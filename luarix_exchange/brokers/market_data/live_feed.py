@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import logging
 import threading
 import time
@@ -197,11 +198,43 @@ def reset_shared_socket_manager() -> None:
     global _shared_twm, _shared_twm_testnet
     with _shared_twm_lock:
         twm, _shared_twm, _shared_twm_testnet = _shared_twm, None, None
+        _streams.clear()
     if twm is not None:
         try:
             twm.stop()
         except Exception:  # pragma: no cover - apagar nunca debe tumbar al que apaga
             logger.warning("Feed: fallo al parar el manager compartido.", exc_info=True)
+
+
+#: (symbol, timeframe) -> (nombre del socket, {token del suscriptor: handler}).
+#:
+#: Un stream, VARIOS interesados. Con un manager por proceso el nombre que
+#: devuelve `start_kline_socket` sale del stream (`btcusdt@kline_1m`), no de
+#: quien se suscribe: dos cuentas sobre el mismo par reciben el mismo nombre.
+#: Sin este registro pasaban las dos cosas que se vieron en vivo el
+#: 2026-12-04: la segunda suscripción pisaba el callback de la primera, y la
+#: primera desuscripción cerraba EL stream -- dejando sin velas a la otra
+#: estrategia (cortacircuitos a los 5 min) y reventando el hilo del listener
+#: con `KeyError` al cerrarlo por segunda vez.
+_streams: dict[tuple[str, str], tuple[str, dict[int, Callable[[dict], None]]]] = {}
+_next_subscriber_token = itertools.count(1)
+
+
+def _fanout(key: tuple[str, str]) -> Callable[[dict], None]:
+    def reparte(msg: dict) -> None:
+        entrada = _streams.get(key)
+        if entrada is None:
+            return
+        # Copia: un handler puede desuscribirse mientras se reparte.
+        for handler in list(entrada[1].values()):
+            try:
+                handler(msg)
+            except Exception:
+                # El grafo roto de una cuenta no puede dejar sin velas al
+                # resto de las que comparten este stream.
+                logger.warning("Feed %s %s: un suscriptor falló con esta vela.", *key, exc_info=True)
+
+    return reparte
 
 
 class WebSocketMarketDataFeed(LiveMarketDataFeed):
@@ -210,8 +243,9 @@ class WebSocketMarketDataFeed(LiveMarketDataFeed):
 
     Las suscripciones de TODO el proceso van a un único
     `ThreadedWebsocketManager` (`_shared_socket_manager`), con un
-    `start_kline_socket` por (symbol, timeframe). Cada feed recuerda solo los
-    suyos, para poder cerrarlos sin tocar los de las demás cuentas.
+    `start_kline_socket` por (symbol, timeframe) y reparto a todas las cuentas
+    interesadas en ese stream (`_streams`). Cada feed recuerda a cuáles se
+    apuntó, y al irse solo cierra los que ya no le interesan a nadie.
 
     `api_key`/`api_secret` se aceptan por compatibilidad con los llamadores y
     no se usan: los klines son públicos.
@@ -221,38 +255,69 @@ class WebSocketMarketDataFeed(LiveMarketDataFeed):
         self._api_key = api_key
         self._api_secret = api_secret
         self._testnet = testnet
-        # (symbol, timeframe) -> nombre del socket (para `stop_socket`).
-        self._sockets: dict[tuple[str, str], str] = {}
+        #: Identifica a ESTE feed dentro de `_streams`. No vale `id(self)`:
+        #: lo reutiliza el recolector de basura.
+        self._token = next(_next_subscriber_token)
+        self._subscribed: set[tuple[str, str]] = set()
 
     def subscribe(self, symbol: str, timeframe: str, on_new_candle: OnNewCandle) -> None:
         key = (symbol, timeframe)
-        if key in self._sockets:
+        if key in self._subscribed:
             return
         twm = _shared_socket_manager(testnet=self._testnet)
         handler = _kline_handler(symbol, timeframe, on_new_candle)
-        socket_name = twm.start_kline_socket(callback=handler, symbol=symbol, interval=timeframe)
-        self._sockets[key] = socket_name
+        with _shared_twm_lock:
+            entrada = _streams.get(key)
+            if entrada is None:
+                # Primer interesado: se abre el stream. El callback que se
+                # registra es el repartidor, no el handler de esta cuenta --
+                # si no, la cuenta siguiente lo pisaría.
+                socket_name = twm.start_kline_socket(
+                    callback=_fanout(key), symbol=symbol, interval=timeframe
+                )
+                entrada = (socket_name, {})
+                _streams[key] = entrada
+            entrada[1][self._token] = handler
+        self._subscribed.add(key)
 
     def unsubscribe(self, symbol: str, timeframe: str) -> None:
-        socket_name = self._sockets.pop((symbol, timeframe), None)
-        if socket_name:
+        key = (symbol, timeframe)
+        if key not in self._subscribed:
+            return
+        self._subscribed.discard(key)
+        self._drop(key)
+
+    def _drop(self, key: tuple[str, str]) -> None:
+        """Saca a este feed del stream y cierra el socket SOLO si se queda sin
+        interesados. Cerrarlo mientras otra cuenta lo usa la dejaba sin velas,
+        y el cortacircuitos le paraba la estrategia a los 5 minutos."""
+        with _shared_twm_lock:
+            entrada = _streams.get(key)
+            if entrada is None:
+                return
+            entrada[1].pop(self._token, None)
+            if entrada[1]:
+                return
+            _streams.pop(key, None)
+            socket_name = entrada[0]
+        try:
             _shared_socket_manager(testnet=self._testnet).stop_socket(socket_name)
+        except Exception:
+            # `KeyError: 'btcusdt@kline_1m'` cuando python-binance ya lo soltó.
+            # Dejarlo propagar mataba el hilo del listener y con él TODAS las
+            # suscripciones del proceso.
+            logger.warning("Feed: no se pudo cerrar el socket %s.", socket_name, exc_info=True)
 
     def stop(self) -> None:
-        """Cierra SOLO los sockets de este feed.
+        """Se da de baja de SUS streams.
 
         El manager es del proceso: pararlo aquí dejaría sin velas a todas las
-        demás estrategias que estén corriendo.
+        demás estrategias. Y cada stream se cierra solo si este feed era el
+        último interesado.
         """
-        if not self._sockets:
-            return
-        twm = _shared_socket_manager(testnet=self._testnet)
-        for socket_name in self._sockets.values():
-            try:
-                twm.stop_socket(socket_name)
-            except Exception:  # pragma: no cover
-                logger.warning("Feed: fallo al cerrar el socket %s.", socket_name, exc_info=True)
-        self._sockets.clear()
+        for key in list(self._subscribed):
+            self._drop(key)
+        self._subscribed.clear()
 
 
 def _kline_handler(symbol: str, timeframe: str, on_new_candle: OnNewCandle) -> Callable[[dict], None]:
