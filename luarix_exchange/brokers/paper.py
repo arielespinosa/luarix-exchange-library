@@ -1049,21 +1049,46 @@ class PaperBroker(Broker):
             # `sorted` es estable, así que el resto conserva su orden de siempre.
             # En `single`, además, las demás van en el orden en que el precio
             # las tocaría dentro de la vela (`_intrabar_touch`).
+            path = self._intrabar_path(candle)
             if single:
-                path = self._intrabar_path(candle)
                 order_key = lambda o: (o.type != OrderType.MARKET, self._intrabar_touch(o, path))  # noqa: E731
             else:
-                order_key = lambda o: o.type != OrderType.MARKET  # noqa: E731
+                # En `hedge` se conserva el orden de insercion entre ordenes
+                # INDEPENDIENTES -- ahi llenarse las dos es correcto, puedes
+                # tener largo y corto a la vez (ver
+                # `test_paper_broker_intrabar_order.test_hedge_keeps_insertion_order`).
+                #
+                # Pero las dos patas de UN MISMO OCO nunca pueden llenarse las
+                # dos: es un one-cancels-other. Ahi el orden de insercion es
+                # arbitrario (`place_oco_order` mete siempre el TP primero) y
+                # el recorrido del precio es la unica respuesta honesta, igual
+                # que en `single`. Sin esto, una vela que tocaba los dos
+                # niveles se resolvia SIEMPRE como Take Profit -- y `hedge` es
+                # justo el modo que recibe una estrategia de paper por defecto.
+                order_key = lambda o: (  # noqa: E731
+                    o.type != OrderType.MARKET,
+                    self._intrabar_touch(o, path) if o.is_oco_leg else 0,
+                )
             for order in sorted(self.state.pending_orders, key=order_key):
                 if not exit_checked and order.type != OrderType.MARKET:
                     # La salida de la posición va después de las MARKET (que llenan a la apertura) y antes de lo
                     # que la vela active después.
                     self._apply_position_exit(candle)
                     exit_checked = True
-                if single and order.status != OrderStatus.NEW:
-                    # Cancelada o rechazada en esta misma pasada (p. ej. el OCO
-                    # de una entrada que acaba de revertirse). Solo en `single`
-                    # para no alterar el comportamiento histórico de `hedge`.
+                if order.status != OrderStatus.NEW:
+                    # Cancelada o rechazada en esta misma pasada (p. ej. la
+                    # pata hermana de un OCO que acaba de llenar, o el OCO de
+                    # una entrada que acaba de revertirse).
+                    #
+                    # Esto estaba gateado en `single` "para no alterar el
+                    # comportamiento histórico de hedge". Pero ese
+                    # comportamiento era un bug: en `hedge`, una vela que
+                    # tocaba el TP y el SL del mismo OCO llenaba LAS DOS
+                    # patas -- `_cancel_other_leg` cancelaba la hermana y el
+                    # bucle la llenaba igual. La posición se cerraba dos veces
+                    # y el balance sumaba dos salidas (medido: 100.000 ->
+                    # 100.110 -> 100.205). No hay ningún caso legítimo en el
+                    # que una orden que ya no está NEW deba llenarse.
                     continue
                 if single and stop_entry_filled and self._is_stop_entry(order):
                     # Una sola entrada stop ejecutada por vela, como el emulador
