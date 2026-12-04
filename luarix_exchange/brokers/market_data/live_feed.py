@@ -152,57 +152,106 @@ class PollingMarketDataFeed(LiveMarketDataFeed):
         callback(latest_closed)
 
 
+_shared_twm_lock = threading.Lock()
+_shared_twm: ThreadedWebsocketManager | None = None
+_shared_twm_testnet: bool | None = None
+
+
+def _shared_socket_manager(*, testnet: bool = False) -> ThreadedWebsocketManager:
+    """El ÚNICO `ThreadedWebsocketManager` del proceso, arrancado una vez.
+
+    `python-binance` levanta un event loop propio con cada manager, y ese loop
+    es global al proceso: arrancar un segundo mientras el primero corre lanza
+    `RuntimeError: This event loop is already running`. Por eso el manager no
+    puede colgar de la instancia del feed -- `LiveFeedManager` crea un
+    `WebSocketMarketDataFeed` por `BrokerAccount`, así que con un manager por
+    instancia solo se suscribía la PRIMERA cuenta y las demás se quedaban sin
+    velas para siempre (visto en vivo el 2026-12-04 con 7 cuentas).
+
+    No lleva credenciales a propósito: aquí solo se abren klines PÚBLICOS, que
+    no las necesitan. Eso es justo lo que permite que un manager sirva a todas
+    las cuentas, sean de quien sean.
+    """
+    global _shared_twm, _shared_twm_testnet
+    with _shared_twm_lock:
+        if _shared_twm is None:
+            _shared_twm = ThreadedWebsocketManager(testnet=testnet)
+            _shared_twm.start()
+            _shared_twm_testnet = testnet
+        elif _shared_twm_testnet != testnet:
+            # Un proceso no puede tener los dos a la vez (un solo event loop).
+            # No se rompe nada: las velas siguen llegando del endpoint del
+            # primero, pero conviene que quede dicho.
+            logger.warning(
+                "Feed: se pidió testnet=%s pero el manager del proceso ya corre con testnet=%s; "
+                "se reutiliza el existente.",
+                testnet,
+                _shared_twm_testnet,
+            )
+        return _shared_twm
+
+
+def reset_shared_socket_manager() -> None:
+    """Para y olvida el manager del proceso. Para tests y para un worker que
+    quiera empezar de cero; en producción nadie lo llama."""
+    global _shared_twm, _shared_twm_testnet
+    with _shared_twm_lock:
+        twm, _shared_twm, _shared_twm_testnet = _shared_twm, None, None
+    if twm is not None:
+        try:
+            twm.stop()
+        except Exception:  # pragma: no cover - apagar nunca debe tumbar al que apaga
+            logger.warning("Feed: fallo al parar el manager compartido.", exc_info=True)
+
+
 class WebSocketMarketDataFeed(LiveMarketDataFeed):
     """
     Real-time push via Binance's kline websocket.
 
-    UN solo `ThreadedWebsocketManager` compartido para TODAS las suscripciones
-    (un `start_kline_socket` por (symbol, timeframe)), no uno por símbolo:
-    `python-binance` arranca un event loop propio por cada `ThreadedWebsocketManager`,
-    y crear un segundo manager mientras el primero corre lanza
-    `RuntimeError: This event loop is already running` ("Binance Socket Manager
-    failed to initialize"). Con un manager compartido, varias estrategias en
-    distintos símbolos/temporalidades conviven en el mismo feed.
+    Las suscripciones de TODO el proceso van a un único
+    `ThreadedWebsocketManager` (`_shared_socket_manager`), con un
+    `start_kline_socket` por (symbol, timeframe). Cada feed recuerda solo los
+    suyos, para poder cerrarlos sin tocar los de las demás cuentas.
+
+    `api_key`/`api_secret` se aceptan por compatibilidad con los llamadores y
+    no se usan: los klines son públicos.
     """
 
     def __init__(self, api_key: str, api_secret: str, testnet: bool = False):
         self._api_key = api_key
         self._api_secret = api_secret
         self._testnet = testnet
-        self._twm: ThreadedWebsocketManager | None = None
-        self._started = False
         # (symbol, timeframe) -> nombre del socket (para `stop_socket`).
         self._sockets: dict[tuple[str, str], str] = {}
-
-    def _ensure_started(self) -> ThreadedWebsocketManager:
-        if self._twm is None:
-            self._twm = ThreadedWebsocketManager(
-                api_key=self._api_key, api_secret=self._api_secret, testnet=self._testnet
-            )
-        if not self._started:
-            self._twm.start()
-            self._started = True
-        return self._twm
 
     def subscribe(self, symbol: str, timeframe: str, on_new_candle: OnNewCandle) -> None:
         key = (symbol, timeframe)
         if key in self._sockets:
             return
-        twm = self._ensure_started()
+        twm = _shared_socket_manager(testnet=self._testnet)
         handler = _kline_handler(symbol, timeframe, on_new_candle)
         socket_name = twm.start_kline_socket(callback=handler, symbol=symbol, interval=timeframe)
         self._sockets[key] = socket_name
 
     def unsubscribe(self, symbol: str, timeframe: str) -> None:
         socket_name = self._sockets.pop((symbol, timeframe), None)
-        if socket_name and self._twm is not None:
-            self._twm.stop_socket(socket_name)
+        if socket_name:
+            _shared_socket_manager(testnet=self._testnet).stop_socket(socket_name)
 
     def stop(self) -> None:
-        if self._twm is not None and self._started:
-            self._twm.stop()
-        self._twm = None
-        self._started = False
+        """Cierra SOLO los sockets de este feed.
+
+        El manager es del proceso: pararlo aquí dejaría sin velas a todas las
+        demás estrategias que estén corriendo.
+        """
+        if not self._sockets:
+            return
+        twm = _shared_socket_manager(testnet=self._testnet)
+        for socket_name in self._sockets.values():
+            try:
+                twm.stop_socket(socket_name)
+            except Exception:  # pragma: no cover
+                logger.warning("Feed: fallo al cerrar el socket %s.", socket_name, exc_info=True)
         self._sockets.clear()
 
 
