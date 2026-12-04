@@ -68,6 +68,22 @@ def _is_short(record: Mapping[str, Any]) -> bool:
     return marca in ("SHORT", "SELL")
 
 
+def _moment(value: Any) -> datetime | None:
+    """La hora real de la entrada, si el snapshot la trae.
+
+    Importa el ORDEN: `pair_entries_with_ocos` reparte las OCO sin enlace
+    entre las entradas por orden de fill. Si todo lo sembrado compartiera la
+    hora del reinicio, ese orden sería arbitrario."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    try:
+        return datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
 def _entry_price(position: Mapping[str, Any]) -> Decimal | None:
     return _number(position.get("fill_price") if position.get("fill_price") is not None
                    else position.get("entry_price"))
@@ -119,6 +135,7 @@ def seed_paper_state(
         if cantidad is None or cantidad <= 0:
             continue
         entry_id = str(posicion.get("entry_id") or "") or None
+        llenada_en = _moment(posicion.get("fill_time")) or sembrado_en
         entrada = PaperOrder(
             symbol=posicion.get("symbol") or "",
             side=OrderSide.SELL if _is_short(posicion) else OrderSide.BUY,
@@ -127,8 +144,8 @@ def seed_paper_state(
             status=OrderStatus.FILLED,
             executed_qty=cantidad,
             fill_price=_entry_price(posicion),
-            transact_time=sembrado_en,
-            working_time=sembrado_en,
+            transact_time=llenada_en,
+            working_time=llenada_en,
             is_oco_leg=False,
             order_id=broker.state.generate_order_id(),
             client_order_id=entry_id,

@@ -449,6 +449,27 @@ class ExecutionReportFactory:
 # PAPER BROKER
 # ============================================================================
 
+def _as_instant(moment: "datetime | None") -> datetime:
+    """Una fecha comparable con cualquier otra, lleve zona o no.
+
+    Un mismo `EngineState` puede mezclarlas: el backtest y la celda del
+    orquestador escriben naive (`datetime.utcnow()`), y el camino en vivo del
+    backend saca la suya de la VELA, que llega con zona. Basta una posición
+    rehidratada de la corrida anterior junto a otra abierta con una vela de
+    ahora para que ordenarlas lance `can't compare offset-naive and
+    offset-aware datetimes` -- y, dentro de `sync_operations_snapshot`, el
+    cortacircuitos detenga la estrategia (visto en vivo el 2026-12-04).
+
+    Llevar zona o no es un detalle de quién la escribió, no una diferencia de
+    instante: una naive se interpreta como UTC.
+    """
+    if moment is None:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
 def pair_entries_with_ocos(state: "EngineState") -> list[tuple["PaperOrder", "PaperOCO | None"]]:
     """Cada entrada llenada con la OCO que la protege (o `None`), en orden de fill.
 
@@ -465,9 +486,9 @@ def pair_entries_with_ocos(state: "EngineState") -> list[tuple["PaperOrder", "Pa
     entries = sorted(
         (order for order in state.filled_orders
          if not order.is_oco_leg and order.metadata.get("closes_order_id") is None),
-        key=lambda order: order.transact_time or order.working_time or datetime.min,
+        key=lambda order: _as_instant(order.transact_time or order.working_time),
     )
-    ocos = sorted(state.oco_orders, key=lambda oco: oco.created_at)
+    ocos = sorted(state.oco_orders, key=lambda oco: _as_instant(oco.created_at))
     linked: dict[int, PaperOCO] = {}
     unlinked_by_symbol: dict[str, list[PaperOCO]] = {}
     for oco in ocos:

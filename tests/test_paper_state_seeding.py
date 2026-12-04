@@ -291,3 +291,45 @@ class SeededStateWorksWithTheSimulatorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SeededEntriesKeepTheirOwnFillTimeTests(unittest.TestCase):
+    """El orden de las entradas importa: `pair_entries_with_ocos` reparte las
+    OCO sin enlace entre las entradas POR ORDEN de fill. Si todo lo sembrado
+    comparte la hora del reinicio, ese orden se vuelve arbitrario."""
+
+    def setUp(self):
+        self.broker = PaperBroker(initial_balance=10_000.0)
+
+    def test_the_recorded_fill_time_is_used_when_the_snapshot_has_it(self):
+        seed_paper_state(self.broker, open_positions=[{
+            "entry_id": "1", "symbol": "BTCUSDT", "direction": "LONG", "quantity": 1.0,
+            "fill_price": 100.0, "fill_time": "2026-12-04T10:00:00+00:00",
+        }])
+
+        entrada = self.broker.state.filled_orders[0]
+        self.assertEqual(entrada.transact_time.hour, 10)
+
+    def test_two_seeded_positions_keep_their_relative_order(self):
+        from luarix_exchange.brokers.paper import pair_entries_with_ocos
+
+        seed_paper_state(self.broker, open_positions=[
+            {"entry_id": "segunda", "symbol": "BTCUSDT", "direction": "LONG", "quantity": 1.0,
+             "fill_price": 100.0, "fill_time": "2026-12-04T11:00:00+00:00"},
+            {"entry_id": "primera", "symbol": "BTCUSDT", "direction": "LONG", "quantity": 1.0,
+             "fill_price": 100.0, "fill_time": "2026-12-04T10:00:00+00:00"},
+        ])
+
+        orden = [e.client_order_id for e, _ in pair_entries_with_ocos(self.broker.state)]
+        self.assertEqual(orden, ["primera", "segunda"])
+
+    def test_an_unparsable_or_missing_fill_time_falls_back_to_the_seeding_moment(self):
+        seed_paper_state(self.broker, open_positions=[
+            {"entry_id": "1", "symbol": "BTCUSDT", "direction": "LONG", "quantity": 1.0,
+             "fill_price": 100.0, "fill_time": "no es una fecha"},
+            {"entry_id": "2", "symbol": "BTCUSDT", "direction": "LONG", "quantity": 1.0,
+             "fill_price": 100.0},
+        ])
+
+        for entrada in self.broker.state.filled_orders:
+            self.assertIsNotNone(entrada.transact_time)
