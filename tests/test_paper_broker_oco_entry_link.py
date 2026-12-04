@@ -86,7 +86,7 @@ class SinglePositionOneLegProtectedTests(unittest.TestCase):
 class HedgeOcoBindsToItsOwnEntryTests(unittest.TestCase):
 
     def test_stop_closes_the_protected_entry_not_the_older_one(self):
-        broker, _ = _broker(position_mode="hedge")
+        broker, _ = _broker(position_mode="hedge", pyramiding=2)
         broker.on_candle(SYMBOL, "1h", _candle(0, 100, 101, 99, 100))
         _market(broker, Side.BUY, 1)                        # A @100, sin protección
         broker.on_candle(SYMBOL, "1h", _candle(1, 100, 101, 99, 100))
@@ -99,7 +99,7 @@ class HedgeOcoBindsToItsOwnEntryTests(unittest.TestCase):
         self.assertEqual([(p.side, p.entry_price) for p in positions], [("LONG", 100.0)])
 
     def test_pairing_uses_the_link(self):
-        broker, _ = _broker(position_mode="hedge")
+        broker, _ = _broker(position_mode="hedge", pyramiding=2)
         broker.on_candle(SYMBOL, "1h", _candle(0, 100, 101, 99, 100))
         _market(broker, Side.BUY, 1)
         broker.on_candle(SYMBOL, "1h", _candle(1, 100, 101, 99, 100))
@@ -114,7 +114,7 @@ class HedgeOcoBindsToItsOwnEntryTests(unittest.TestCase):
         self.assertEqual(by_price[105.0].entry_order_id, next(e.order_id for e, _ in pairs if float(e.fill_price) == 105.0))
 
     def test_explicit_entry_order_id_wins(self):
-        broker, _ = _broker(position_mode="hedge")
+        broker, _ = _broker(position_mode="hedge", pyramiding=2)
         broker.on_candle(SYMBOL, "1h", _candle(0, 100, 101, 99, 100))
         _market(broker, Side.BUY, 1)
         broker.on_candle(SYMBOL, "1h", _candle(1, 100, 101, 99, 100))
@@ -134,7 +134,7 @@ class UnlinkedOcoFallbackTests(unittest.TestCase):
         from luarix_exchange.brokers.paper import OrderSide, OrderStatus, PaperOCO, PaperOrder
         from luarix_exchange.brokers.paper import OrderType as PaperOrderType
 
-        broker, _ = _broker(position_mode="hedge")
+        broker, _ = _broker(position_mode="hedge", pyramiding=2)
         entry = PaperOrder(symbol=SYMBOL, side=OrderSide.BUY, type=PaperOrderType.MARKET, quantity=Decimal("1"),
                            order_id=1, status=OrderStatus.FILLED, executed_qty=Decimal("1"), fill_price=Decimal("100"))
         broker.state.filled_orders.append(entry)

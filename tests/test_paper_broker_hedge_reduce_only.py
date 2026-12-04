@@ -24,7 +24,7 @@ def _candle(hour: int, o: float, h: float, l: float, c: float) -> pd.Series:
 def _broker():
     reports: list[dict] = []
     broker = PaperBroker(initial_balance=10_000, commission=0.0, fill_model="next_open", market="futures",
-                         position_mode="hedge", on_execution_report=reports.append)
+                         position_mode="hedge", pyramiding=2, on_execution_report=reports.append)
     broker.on_kline = lambda tick: None
     broker.on_candle(SYMBOL, "1h", _candle(0, 100, 101, 99, 100))
     return broker, reports

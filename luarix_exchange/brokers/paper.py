@@ -553,9 +553,10 @@ class PaperBroker(Broker):
         on_kline: Callable | None = None,
         on_execution_report: Callable | None = None,
         speed: float = 0.2,
-        position_mode: str = "hedge",
+        position_mode: str = "single",
         fill_model: str = "signal_close",
         market: str = "spot",
+        pyramiding: int = 1,
     ):
         if market not in self.MARKETS:
             raise ValueError(f"market desconocido: {market!r} (válidos: {self.MARKETS})")
@@ -563,6 +564,10 @@ class PaperBroker(Broker):
             raise ValueError(f"position_mode desconocido: {position_mode!r} (válidos: {self.POSITION_MODES})")
         if fill_model not in self.FILL_MODELS:
             raise ValueError(f"fill_model desconocido: {fill_model!r} (válidos: {self.FILL_MODELS})")
+        #: Cuántas entradas abiertas se admiten a la vez en el mismo sentido y
+        #: símbolo -- el `pyramiding` de TradingView. Vale en los DOS modos:
+        #: `single` lo tenía cableado a 1 y `hedge` no tenía ninguno.
+        self.pyramiding = max(1, int(pyramiding))
         self.position_mode = position_mode
         self.fill_model = fill_model
         self.market = market
@@ -588,7 +593,25 @@ class PaperBroker(Broker):
         default histórico; un valor explícito inválido levanta `ValueError`
         en vez de correr el backtest con otra cosa en silencio."""
         config = config or {}
-        options = {"commission": 0.001, "position_mode": "hedge", "fill_model": "signal_close", "market": "spot"}
+        # `position_mode` por defecto es `single`, no `hedge` (P0-3). `hedge`
+        # significa "cada fill abre una entrada independiente", y como defecto
+        # hacía que un grafo con un nodo `paperbroker` recién puesto naciera
+        # sin ningún tope: una posición nueva por vela. Quien quiera cobertura
+        # ahora la pide, y además con un `pyramiding` que la acota.
+        options = {
+            "commission": 0.001, "position_mode": "single",
+            "fill_model": "signal_close", "market": "spot", "pyramiding": 1,
+        }
+
+        raw_pyramiding = config.get("pyramiding")
+        if raw_pyramiding not in (None, ""):
+            try:
+                pyramiding = int(raw_pyramiding)
+            except (TypeError, ValueError):
+                raise ValueError(f"pyramiding no es un número entero: {raw_pyramiding!r}") from None
+            if pyramiding < 1:
+                raise ValueError(f"pyramiding tiene que ser 1 o más, no {pyramiding}")
+            options["pyramiding"] = pyramiding
 
         raw_commission = config.get("commission_pct")
         if raw_commission not in (None, ""):
@@ -1375,12 +1398,31 @@ class PaperBroker(Broker):
         elif not order.is_oco_leg and order.metadata.get("reduce_only"):
             if not self._resolve_hedge_reduce(order):
                 return
+        elif not order.is_oco_leg and not self._hedge_pyramiding_allows(order):
+            # `hedge` no tenía NINGÚN tope: cada fill abría una entrada
+            # independiente, así que una estrategia que entra en cada vela
+            # abría una posición por vela (P0-3).
+            self._reject(order)
+            return
 
         if not self._spot_cash_covers(order, fill_price):
             self._reject(order)
             return
 
         self._execute(order, fill_price, candle)
+
+    def _hedge_pyramiding_allows(self, order: PaperOrder) -> bool:
+        """¿Cabe otra entrada en el mismo sentido, en modo `hedge`?
+
+        Una orden que CIERRA (`closes_order_id`) no cuenta como entrada
+        nueva; tampoco las patas de OCO, que el llamador ya excluye."""
+        if order.metadata.get("closes_order_id") is not None:
+            return True
+        abiertas = sum(
+            1 for e in self._open_position_entries()
+            if e.symbol.upper() == order.symbol.upper() and e.side == order.side
+        )
+        return abiertas < self.pyramiding
 
     def _resolve_single_position(self, order: PaperOrder, fill_price: Decimal, candle) -> bool:
         """`position_mode="single"`: decide qué hace `order` con la posición
@@ -1398,7 +1440,14 @@ class PaperBroker(Broker):
         if position is None or position.side == order.side:
             if position is None and not reduce_only:
                 return True  # abre la posición
-            # Pirámide 1 (misma dirección) o un cierre sin nada que cerrar.
+            # Misma dirección: se admite mientras quepa en el tope de pirámide
+            # (`pyramiding`, el de TradingView). Antes estaba cableado a 1 y
+            # no había forma de pedir 2 ni 3.
+            if not reduce_only and position is not None:
+                en_la_misma_direccion = sum(1 for e in open_entries if e.side == order.side)
+                if en_la_misma_direccion < self.pyramiding:
+                    return True
+            # Se pasó del tope, o es un cierre sin nada que cerrar.
             self._reject(order)
             return False
 
@@ -1464,11 +1513,21 @@ class PaperBroker(Broker):
                 self._emit(ExecutionReportFactory.expire(order))
 
     def _spot_cash_covers(self, order: PaperOrder, fill_price: Decimal) -> bool:
-        """Al contado, una COMPRA que abre o amplía un largo necesita caja para
-        nocional + comisión. Las patas de OCO y las órdenes que cierran una
-        posición no se comprueban (cerrar nunca se bloquea). Futuros: sin
-        control (no se modela margen)."""
-        if self.market != "spot" or order.side != OrderSide.BUY or order.is_oco_leg:
+        """¿Hay caja para esta orden?
+
+        Al contado, una COMPRA que abre o amplía un largo necesita nocional +
+        comisión. En futuros se comprueba lo mismo para CUALQUIER lado: no se
+        modela apalancamiento, así que la caja es el único freno — y antes no
+        había ninguno, porque la primera condición dejaba pasar todo lo que no
+        fuera spot. Una estrategia en futuros podía abrir sin límite y dejar
+        el saldo en negativo (P0-3).
+
+        Las patas de OCO y las órdenes que cierran una posición no se
+        comprueban: cerrar nunca se bloquea.
+        """
+        if order.is_oco_leg:
+            return True
+        if self.market == "spot" and order.side != OrderSide.BUY:
             return True
         if order.metadata.get("closes_order_id") is not None:
             return True

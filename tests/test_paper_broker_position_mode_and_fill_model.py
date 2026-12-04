@@ -48,9 +48,15 @@ def _positions(broker: PaperBroker) -> list[tuple[str, float]]:
 
 
 class OptionValidationTests(unittest.TestCase):
-    def test_defaults_keep_the_historical_behaviour(self):
+    def test_the_defaults_are_the_safe_ones(self):
+        """`hedge` era el defecto y no tenia ningun tope de piramide: un
+        grafo recien creado nacia pudiendo abrir una posicion por vela
+        (P0-3). El defecto ahora es `single` con `pyramiding=1`."""
         broker = PaperBroker()
-        self.assertEqual((broker.position_mode, broker.fill_model), ("hedge", "signal_close"))
+        self.assertEqual(
+            (broker.position_mode, broker.fill_model, broker.pyramiding),
+            ("single", "signal_close", 1),
+        )
 
     def test_unknown_values_are_rejected(self):
         with self.assertRaises(ValueError):
@@ -64,20 +70,23 @@ class OptionsFromNodeConfigTests(unittest.TestCase):
     traducida a kwargs del constructor -- la MISMA función en los dos motores
     (Django y orquestador), para que no puedan divergir."""
 
-    def test_empty_config_gives_the_historical_defaults(self):
+    def test_empty_config_gives_the_safe_defaults(self):
         self.assertEqual(PaperBroker.options_from_config({}),
-                         {"commission": 0.001, "position_mode": "hedge", "fill_model": "signal_close", "market": "spot"})
+                         {"commission": 0.001, "position_mode": "single", "fill_model": "signal_close",
+                          "market": "spot", "pyramiding": 1})
         self.assertEqual(PaperBroker.options_from_config(None)["commission"], 0.001)
 
     def test_reads_the_three_options_with_commission_in_percent(self):
         options = PaperBroker.options_from_config(
             {"commission_pct": 0, "position_mode": "single", "fill_model": "next_open", "market": "spot"})
-        self.assertEqual(options, {"commission": 0.0, "position_mode": "single", "fill_model": "next_open", "market": "spot"})
+        self.assertEqual(options, {"commission": 0.0, "position_mode": "single", "fill_model": "next_open",
+                          "market": "spot", "pyramiding": 1})
         self.assertAlmostEqual(PaperBroker.options_from_config({"commission_pct": "0.075"})["commission"], 0.00075)
 
     def test_blank_values_fall_back_to_defaults(self):
         options = PaperBroker.options_from_config({"commission_pct": "", "position_mode": "", "fill_model": None})
-        self.assertEqual(options, {"commission": 0.001, "position_mode": "hedge", "fill_model": "signal_close", "market": "spot"})
+        self.assertEqual(options, {"commission": 0.001, "position_mode": "single", "fill_model": "signal_close",
+                          "market": "spot", "pyramiding": 1})
 
     def test_invalid_values_fail_loudly(self):
         for config in ({"commission_pct": "abc"}, {"commission_pct": -1}, {"position_mode": "x"}, {"fill_model": "x"}):
@@ -107,7 +116,10 @@ class NextOpenFillModelTests(unittest.TestCase):
         self.assertEqual([f.fill_price for f in _fills(reports)], [110.0])
 
     def test_default_fill_model_is_unchanged(self):
-        broker, reports = _broker()
+        # `hedge` explicito: lo que mide es el FILL MODEL, y en `single`
+        # (el defecto nuevo) una LIMIT llena a la apertura si es mejor,
+        # lo que cambiaria el precio sin que cambie el fill model.
+        broker, reports = _broker(position_mode="hedge")
         broker.on_candle(SYMBOL, "1h", _candle(0, 100, 101, 99, 100))
         _market(broker, Side.SELL, 1)
         broker.on_candle(SYMBOL, "1h", _candle(1, 110, 120, 105, 115))
@@ -190,7 +202,8 @@ class SinglePositionModeTests(unittest.TestCase):
         self.assertEqual(_positions(broker), [("SHORT", 1.0)])
 
     def test_hedge_mode_is_unchanged_two_independent_positions(self):
-        broker, reports = _broker(fill_model="next_open")
+        # `hedge` explicito: era el defecto y ya no lo es (P0-3).
+        broker, reports = _broker(fill_model="next_open", position_mode="hedge")
         broker.on_candle(SYMBOL, "1h", _candle(0, 100, 101, 99, 100))
         _market(broker, Side.BUY, 1)
         broker.on_candle(SYMBOL, "1h", _candle(1, 100, 101, 99, 100))

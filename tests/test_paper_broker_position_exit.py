@@ -137,7 +137,9 @@ class PositionExitTests(unittest.TestCase):
         self.assertEqual(_closes(reports), [(96.0, "SL")])
 
     def test_only_single_position_mode(self):
-        broker = PaperBroker(initial_balance=100_000, commission=0.0)
+        # `hedge` explicito: lo que prueba es que `set_position_exit`
+        # SOLO vale en `single`, y antes `hedge` era el defecto (P0-3).
+        broker = PaperBroker(initial_balance=100_000, commission=0.0, position_mode="hedge")
         with self.assertRaises(ValueError):
             broker.set_position_exit(SYMBOL, EXIT)
 

@@ -170,7 +170,8 @@ class SingleModeTwoSidedStopsTests(unittest.TestCase):
         self.assertEqual([p.side for p in broker.get_positions()], ["SHORT"])
 
     def test_hedge_mode_keeps_filling_both(self):
-        broker, reports = _broker()
+        # `hedge` explicito: era el defecto y ya no lo es (P0-3).
+        broker, reports = _broker(position_mode="hedge")
         _stop(broker, Side.BUY, 105, valid_candles=1)
         _stop(broker, Side.SELL, 95, valid_candles=1)
         broker.on_candle(SYMBOL, "1h", _candle(1, 100, 106, 90, 97))

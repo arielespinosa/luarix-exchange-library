@@ -82,10 +82,20 @@ class SpotFundsTests(unittest.TestCase):
         self.assertNotIn("REJECTED", _kinds(reports))
         self.assertTrue(any(r.get("closes") for r in reports))
 
-    def test_futures_keep_the_historical_behaviour(self):
+    def test_futures_now_checks_the_cash_too(self):
+        """Futuros se saltaba el control en la PRIMERA condicion, asi que una
+        estrategia podia abrir sin limite y dejar el saldo en negativo (P0-3).
+        No se modela apalancamiento, asi que la caja es el unico freno."""
         broker, reports = _broker(market="futures")
         broker.on_candle(SYMBOL, "1h", _candle(0, 100))
-        _buy(broker, 20)
+        _buy(broker, 20)                      # 2.000 de nocional con 1.000 de caja
+        broker.on_candle(SYMBOL, "1h", _candle(1, 100))
+        self.assertEqual(_kinds(reports)[-1], "REJECTED")
+
+    def test_futures_still_fills_what_it_can_pay(self):
+        broker, reports = _broker(market="futures")
+        broker.on_candle(SYMBOL, "1h", _candle(0, 100))
+        _buy(broker, 5)                       # 500 de nocional con 1.000 de caja
         broker.on_candle(SYMBOL, "1h", _candle(1, 100))
         self.assertEqual(_kinds(reports)[-1], "FILLED")
 

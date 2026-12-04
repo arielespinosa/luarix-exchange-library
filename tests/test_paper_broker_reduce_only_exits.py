@@ -87,7 +87,8 @@ class ReduceOnlyExitsTests(unittest.TestCase):
         self.assertEqual(broker.get_positions(), [])
 
     def test_hedge_limit_keeps_filling_at_the_limit_price(self):
-        broker, reports = _broker()
+        # `hedge` explicito: era el defecto y ya no lo es (P0-3).
+        broker, reports = _broker(position_mode="hedge", pyramiding=2)
         broker.place_order(OrderRequest(symbol=SYMBOL, side=Side.SELL, quantity=1, order_type=OrderType.LIMIT,
                                         price=105))
         broker.on_candle(SYMBOL, "1h", _candle(1, 108, 110, 107, 109))

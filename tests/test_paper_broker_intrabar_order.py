@@ -77,7 +77,8 @@ class IntrabarOrderSinglePositionTests(unittest.TestCase):
         self.assertEqual([p.side for p in broker.get_positions()], ["SHORT"])
 
     def test_hedge_keeps_insertion_order(self):
-        broker, reports = _broker()
+        # `hedge` explicito: era el defecto y ya no lo es (P0-3).
+        broker, reports = _broker(position_mode="hedge", pyramiding=2)
         _stop(broker, Side.SELL, 95)
         _stop(broker, Side.BUY, 105)
         broker.on_candle(SYMBOL, "1h", _candle(1, 100, 106, 93, 98))
