@@ -45,6 +45,28 @@ class OrderInfoTests(unittest.TestCase):
         # cero" -- que sería un nivel real y catastrófico.
         self.assertIsNone(info.stop_price)
 
+    def test_binance_spot_market_llenada_trae_el_precio_medio(self):
+        # La API de spot no manda `avgPrice` (solo futuros): el precio medio
+        # sale de lo ejecutado. Sin él, una MARKET llenada se registraba al
+        # precio pedido (el cierre de la vela) y TP/SL y PnL salían de ahí.
+        info = OrderInfo.from_binance({
+            "orderId": 665665, "symbol": "BTCUSDT", "status": "FILLED",
+            "side": "BUY", "type": "MARKET", "origQty": "0.00200000", "executedQty": "0.00200000",
+            "cummulativeQuoteQty": "102.60228000", "price": "0.00000000", "stopPrice": "0.00000000",
+        })
+        self.assertAlmostEqual(info.average_price, 51301.14)
+
+    def test_binance_avgprice_de_futuros_manda_y_sin_ejecucion_no_hay_media(self):
+        futures = OrderInfo.from_binance({
+            "orderId": 1, "status": "FILLED", "executedQty": "2", "cumQuote": "100", "avgPrice": "50.5",
+        }, market="futures")
+        self.assertEqual(futures.average_price, 50.5)
+        nueva = OrderInfo.from_binance({
+            "orderId": 2, "status": "NEW", "executedQty": "0.00000000", "cummulativeQuoteQty": "0.00000000",
+            "price": "46146.0",
+        })
+        self.assertIsNone(nueva.average_price)
+
     def test_bitunix_futures_part_filled_es_partially_filled(self):
         # Bitunix dice PART_FILLED donde Binance dice PARTIALLY_FILLED. Sin
         # traducir, un `status == "PARTIALLY_FILLED"` nunca sería cierto acá.

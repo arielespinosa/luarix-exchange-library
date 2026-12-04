@@ -373,6 +373,14 @@ class OrderInfo:
             return None
 
     @classmethod
+    def _binance_spot_average(cls, raw: dict) -> float | None:
+        """Precio medio de una orden de spot: su API no manda `avgPrice`
+        (solo futuros), así que sale de lo ejecutado."""
+        quote = cls._float_or_none(raw.get("cummulativeQuoteQty"))
+        executed = cls._float_or_none(raw.get("executedQty"))
+        return quote / executed if quote and executed else None
+
+    @classmethod
     def from_binance(cls, raw: dict, market: str = "spot") -> OrderInfo:
         return cls(
             order_id=str(raw.get("orderId", "")),
@@ -383,7 +391,7 @@ class OrderInfo:
             quantity=float(raw.get("origQty") or 0),
             filled_quantity=float(raw.get("executedQty") or 0),
             price=cls._float_or_none(raw.get("price")),
-            average_price=cls._float_or_none(raw.get("avgPrice")),
+            average_price=cls._float_or_none(raw.get("avgPrice")) or cls._binance_spot_average(raw),
             stop_price=cls._float_or_none(raw.get("stopPrice")),
             client_order_id=raw.get("clientOrderId"),
             reduce_only=bool(raw.get("reduceOnly", False)),
