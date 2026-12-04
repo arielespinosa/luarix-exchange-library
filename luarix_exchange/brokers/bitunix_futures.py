@@ -349,7 +349,7 @@ class BitunixFuturesClient:
     def place_order(self, *, symbol: str, side: str, quantity: float,
                     price: float | None, order_type: str,
                     tp_price: float | None = None, sl_price: float | None = None,
-                    reduce_only: bool = False,
+                    reduce_only: bool = False, client_order_id: str | None = None,
                     margin_coin: str = DEFAULT_MARGIN_COIN) -> dict:
         """Coloca una orden de futuros, opcionalmente con su TP/SL adjunto.
 
@@ -389,6 +389,14 @@ class BitunixFuturesClient:
             # (2026-10-26); las LIMIT de julio, con `effect`, entraron bien.
             "effect": "GTC",
         }
+        # El id de cliente, cuando quien llama trae uno. Es lo que hace
+        # seguro reintentar una orden cuya respuesta se perdió: con el mismo
+        # id, Bitunix rechaza el duplicado en vez de abrir otra posición.
+        # El campo es `clientId` -- lo confirma nuestro propio lado de
+        # lectura, que ya lo lee así (`OrderInfo.from_bitunix`).
+        # Vacío NO es lo mismo que ausente, así que solo se manda si hay.
+        if client_order_id:
+            body["clientId"] = str(client_order_id)
         # El precio solo en LIMIT: en MARKET no lo pide la API y el motor
         # mandaba el cierre de la vela, que ahí no significa nada.
         if order_type == "LIMIT" and price is not None:

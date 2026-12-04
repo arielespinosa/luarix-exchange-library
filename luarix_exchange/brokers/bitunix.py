@@ -332,7 +332,8 @@ class BitunixBroker(Broker, SymbolRulesSource, AccountSummarySource, TickerStats
             )
 
     @staticmethod
-    def _ack(order_id: str, order: OrderRequest, raw: dict, **sent) -> OrderAck:
+    def _ack(order_id: str, order: OrderRequest, raw: dict,
+             client_order_id: str | None = None, **sent) -> OrderAck:
         """`OrderAck` con los campos que la clase REALMENTE tiene.
 
         Todos los constructores de este broker pasaban `order_id=` y
@@ -345,7 +346,12 @@ class BitunixBroker(Broker, SymbolRulesSource, AccountSummarySource, TickerStats
         escribió."""
         return OrderAck(
             exchange_order_id=order_id,
-            client_order_id=order.client_order_id,
+            # SOLO el id que de verdad viajó. El SDK de spot
+            # (`bitunix.BitunixClient.place_order`) no tiene parámetro para
+            # un id de cliente, y aun así esto devolvía el del pedido:
+            # fingía que había viajado. Construir idempotencia sobre esa
+            # mentira es peor que no tenerla, así que spot ahora dice `None`.
+            client_order_id=client_order_id,
             symbol=order.symbol,
             side=order.side,
             status=OrderStatus.NEW,
@@ -390,12 +396,18 @@ class BitunixBroker(Broker, SymbolRulesSource, AccountSummarySource, TickerStats
             # segundo, el take-profit de un largo abría un corto real -- ver
             # `BitunixFuturesClient.place_order` y `docs/plans/bugs.md`.
             reduce_only=order.reduce_only,
+            # Futuros SÍ puede llevar el id de cliente: el cliente HTTP es
+            # nuestro. Es lo que hace seguro reintentar una orden cuya
+            # respuesta se perdió, en vez de abrir una segunda posición.
+            client_order_id=order.client_order_id or None,
             **sent,
         )
         order_id = str(data.get("orderId", "")) if isinstance(data, dict) else ""
         if not order_id:
             raise BitunixApiError(f"Bitunix aceptó la orden de futuros pero no devolvió `orderId`: {data!r}")
-        return self._ack(order_id, order, data, **sent), []
+        return self._ack(
+            order_id, order, data, client_order_id=order.client_order_id or None, **sent
+        ), []
 
     def _futures_rules(self, symbol: str) -> SymbolRules | None:
         """Step y tick del par en futuros, de la lista pública de pares, una
