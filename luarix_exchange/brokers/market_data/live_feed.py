@@ -207,8 +207,40 @@ class WebSocketMarketDataFeed(LiveMarketDataFeed):
 
 
 def _kline_handler(symbol: str, timeframe: str, on_new_candle: OnNewCandle) -> Callable[[dict], None]:
+    """Un socket de velas que NO se muere con el primer mensaje raro (B-6).
+
+    Antes pasaba cualquier `msg` a `Candle.from_binance`, que hace `msg["k"]`
+    a pelo. Cuando python-binance entrega un aviso de error (`{"e": "error",
+    ...}`, visto en producción tras una conexión inestable con
+    `BinanceWebsocketQueueOverflow`), saltaba `KeyError: 'k'`, la tarea del
+    listener terminaba ("Task exception was never retrieved") y ese socket no
+    volvía a entregar velas NUNCA. A los 5 minutos el cortacircuitos paraba la
+    estrategia -- correcto -- pero el feed no se recuperaba solo: había que
+    reiniciar el worker.
+
+    Ahora se ignora y se registra lo que no sea una vela, para que
+    python-binance siga vivo y reconecte por su cuenta. Perder un mensaje es
+    recuperable; perder el socket, no.
+    """
+
     def handle(msg: dict) -> None:
-        candle = Candle.from_binance(msg)
+        if not isinstance(msg, dict):
+            logger.warning("Feed %s %s: mensaje inesperado (%s), ignorado.", symbol, timeframe, type(msg).__name__)
+            return
+        event = msg.get("e")
+        if event != "kline":
+            # `error` es el caso real que mataba el socket; el resto
+            # (confirmaciones de suscripción, pongs) tampoco son velas.
+            log = logger.warning if event == "error" else logger.debug
+            log("Feed %s %s: mensaje '%s' ignorado (%s).", symbol, timeframe, event, msg.get("m") or "sin detalle")
+            return
+        try:
+            candle = Candle.from_binance(msg)
+        except (KeyError, TypeError, ValueError):
+            # Una vela mal formada cuesta ESA vela; dejarla propagar costaría
+            # el feed entero. Si dejan de llegar, el cortacircuitos ya avisa.
+            logger.warning("Feed %s %s: vela mal formada, ignorada.", symbol, timeframe, exc_info=True)
+            return
         if candle.is_closed:  # ignore the still-forming candle each kline tick also carries
             on_new_candle(candle)
 
