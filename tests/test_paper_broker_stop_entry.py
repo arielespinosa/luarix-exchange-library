@@ -132,10 +132,6 @@ class StopEntryTests(unittest.TestCase):
             broker.place_order(OrderRequest(symbol=SYMBOL, side=Side.BUY, quantity=1, order_type=OrderType.STOP_LOSS))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SingleModeTwoSidedStopsTests(unittest.TestCase):
     """Stops de entrada a los dos lados (TradingView "Volatility expansion-close"):
     en `single` solo se ejecuta la primera que toca el camino intrabar."""
@@ -176,3 +172,55 @@ class SingleModeTwoSidedStopsTests(unittest.TestCase):
         _stop(broker, Side.SELL, 95, valid_candles=1)
         broker.on_candle(SYMBOL, "1h", _candle(1, 100, 106, 90, 97))
         self.assertEqual(sorted(_fill_prices(reports)), [95.0, 105.0])
+
+
+class SingleModeTwoSidedStopLimitsTests(unittest.TestCase):
+    """La MISMA regla, con el tipo que coloca el nodo real.
+
+    `SingleModeTwoSidedStopsTests` la prueba con `STOP_LOSS`, y el
+    `stop-order` node manda `STOP_LOSS_LIMIT` (ver `_stop_limit`): la regla de
+    "una sola entrada stop por vela" se saltaba entera en producción. Lo que
+    pagaba: en `single` con pirámide 1, una vela que toca los dos stops abría
+    DOS posiciones -- la segunda revirtiendo la que la primera acababa de
+    abrir--, que es justo lo que `single` promete que no pasa.
+
+    Medido en la plantilla `volatility-expansion-close` sobre BTCUSDT diario
+    2024-2026: 234 entradas contra las 224 del oráculo de TradingView, 13 de
+    sobra en velas de dos toques (la primera, 2024-02-20)."""
+
+    def _two_sided(self, candle):
+        broker, reports = _broker(position_mode="single", fill_model="next_open")
+        _stop_limit(broker, Side.BUY, 105, valid_candles=1)
+        _stop_limit(broker, Side.SELL, 95, valid_candles=1)
+        broker.on_candle(SYMBOL, "1h", candle)
+        return broker, reports
+
+    def test_high_closer_to_open_fills_the_buy_stop_only(self):
+        broker, reports = self._two_sided(_candle(1, 100, 106, 90, 97))  # open->high->low
+        self.assertEqual(_fill_prices(reports), [105.0])
+        self.assertEqual([p.side for p in broker.get_positions()], ["LONG"])
+
+    def test_low_closer_to_open_fills_the_sell_stop_only(self):
+        broker, reports = self._two_sided(_candle(1, 100, 110, 94, 97))  # open->low->high
+        self.assertEqual(_fill_prices(reports), [95.0])
+        self.assertEqual([p.side for p in broker.get_positions()], ["SHORT"])
+
+    def test_an_independent_stop_loss_exit_is_not_a_stop_entry(self):
+        """El SL del flujo de órdenes independientes también es
+        `STOP_LOSS_LIMIT` y NO es una entrada: que salte no puede consumir el
+        cupo de la vela ni impedir que una entrada stop se ejecute."""
+        broker, reports = _broker(position_mode="single", fill_model="next_open")
+        broker.place_order(OrderRequest(symbol=SYMBOL, side=Side.BUY, quantity=1, order_type=OrderType.MARKET))
+        broker.on_candle(SYMBOL, "1h", _candle(1, 100, 101, 99, 100))
+        # El SL que protege el largo, y la entrada stop contraria de la vela.
+        broker.place_order(OrderRequest(symbol=SYMBOL, side=Side.SELL, quantity=1,
+                                        order_type=OrderType.STOP_LOSS_LIMIT, stop_price=98, reduce_only=True))
+        _stop_limit(broker, Side.SELL, 95, valid_candles=1)
+        broker.on_candle(SYMBOL, "1h", _candle(2, 100, 101, 90, 92))
+
+        self.assertEqual(_fill_prices(reports), [100.0, 98.0, 95.0])  # entrada, SL de salida, entrada corta
+        self.assertEqual([p.side for p in broker.get_positions()], ["SHORT"])
+
+
+if __name__ == "__main__":
+    unittest.main()

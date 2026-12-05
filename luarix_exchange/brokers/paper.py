@@ -92,6 +92,13 @@ class PaperOrder:
     is_oco_leg: bool = False
     parent_oco_id: Optional[int] = None
     metadata: dict = field(default_factory=dict)
+    #: El tipo que PIDIÓ quien colocó la orden, cuando no coincide con el
+    #: interno: con `fill_model="signal_close"` (el defecto) `place_order`
+    #: guarda una MARKET como LIMIT interna, y de `type` ya no se puede
+    #: deducir qué se pidió. Decide si la orden desliza (ver `_slipped`).
+    #: `None` significa "`type` es el pedido": patas de OCO y salidas de
+    #: posición, que no pasan por `place_order`.
+    requested_type: Optional[OrderType] = None
 
     @property
     def remaining_qty(self) -> Decimal:
@@ -557,6 +564,8 @@ class PaperBroker(Broker):
         fill_model: str = "signal_close",
         market: str = "spot",
         pyramiding: int = 1,
+        slippage: float = 0.0,
+        commission_fixed: float = 0.0,
     ):
         if market not in self.MARKETS:
             raise ValueError(f"market desconocido: {market!r} (válidos: {self.MARKETS})")
@@ -568,6 +577,17 @@ class PaperBroker(Broker):
         #: símbolo -- el `pyramiding` de TradingView. Vale en los DOS modos:
         #: `single` lo tenía cableado a 1 y `hedge` no tenía ninguno.
         self.pyramiding = max(1, int(pyramiding))
+        #: Fracción que se paga PEOR en cada ejecución a mercado o de stop
+        #: (0,0005 = 0,05 %). Defecto 0: el simulador no modelaba ninguno, y
+        #: con 0 se comporta exactamente igual que antes.
+        if float(slippage) < 0:
+            raise ValueError(f"slippage no puede ser negativo: {slippage}")
+        #: Comisión fija por ejecución, en moneda de cotización. La de
+        #: porcentaje (`commission`) sigue existiendo y se suman.
+        if float(commission_fixed) < 0:
+            raise ValueError(f"commission_fixed no puede ser negativa: {commission_fixed}")
+        self.slippage = float(slippage)
+        self.commission_fixed = float(commission_fixed)
         self.position_mode = position_mode
         self.fill_model = fill_model
         self.market = market
@@ -601,6 +621,7 @@ class PaperBroker(Broker):
         options = {
             "commission": 0.001, "position_mode": "single",
             "fill_model": "signal_close", "market": "spot", "pyramiding": 1,
+            "slippage": 0.0, "commission_fixed": 0.0,
         }
 
         raw_pyramiding = config.get("pyramiding")
@@ -613,15 +634,24 @@ class PaperBroker(Broker):
                 raise ValueError(f"pyramiding tiene que ser 1 o más, no {pyramiding}")
             options["pyramiding"] = pyramiding
 
-        raw_commission = config.get("commission_pct")
-        if raw_commission not in (None, ""):
+        # Los tres números no negativos del nodo. Los `_pct` llegan en
+        # PORCENTAJE (0,1 = 0,1 %) y se guardan como fracción;
+        # `commission_fixed` va en moneda de cotización y se guarda tal cual.
+        for clave, destino, divisor in (
+            ("commission_pct", "commission", 100.0),
+            ("slippage_pct", "slippage", 100.0),
+            ("commission_fixed", "commission_fixed", 1.0),
+        ):
+            crudo = config.get(clave)
+            if crudo in (None, ""):
+                continue
             try:
-                commission_pct = float(raw_commission)
+                valor = float(crudo)
             except (TypeError, ValueError):
-                raise ValueError(f"commission_pct no es un número: {raw_commission!r}") from None
-            if commission_pct < 0:
-                raise ValueError(f"commission_pct no puede ser negativa: {commission_pct}")
-            options["commission"] = commission_pct / 100
+                raise ValueError(f"{clave} no es un número: {crudo!r}") from None
+            if valor < 0:
+                raise ValueError(f"{clave} no puede ser negativa: {valor}")
+            options[destino] = valor / divisor
 
         for key, valid in (
             ("position_mode", cls.POSITION_MODES), ("fill_model", cls.FILL_MODELS), ("market", cls.MARKETS),
@@ -859,6 +889,8 @@ class PaperBroker(Broker):
             status=OrderStatus.NEW,
             working_time=datetime.utcnow(),
             metadata=self._paper_metadata(order),
+            # Los 4 miembros de `CoreOrderType` existen en `OrderType`.
+            requested_type=OrderType(order.order_type.value),
         )
 
         self.state.pending_orders.append(paper_order)
@@ -1252,7 +1284,27 @@ class PaperBroker(Broker):
         return None
 
     def _is_stop_entry(self, order: PaperOrder) -> bool:
-        return order.type == OrderType.STOP_LOSS and not order.is_oco_leg
+        """Una orden stop que ABRIRÍA posición, que es la que entra en el cupo
+        de "una sola por vela" (ver `on_candle`).
+
+        Los DOS tipos de stop cuentan. Esto miraba solo `STOP_LOSS`, y el
+        `stop-order` node -- el único que coloca entradas stop -- manda
+        `STOP_LOSS_LIMIT`: el cupo no se aplicaba nunca en producción, así que
+        una vela que tocaba los dos stops abría dos posiciones, la segunda
+        revirtiendo la que la primera acababa de abrir. Con `single` y
+        pirámide 1 eso contradice al propio modo, antes de hablar de paridad
+        con TradingView (medido: 234 entradas vs 224 del oráculo en
+        `volatility-expansion-close`, BTCUSDT diario 2024-2026).
+
+        Lo que NO cuenta: las patas de un OCO y las salidas `reduce_only` --
+        el SL del flujo de órdenes independientes también es
+        `STOP_LOSS_LIMIT`, y cerrar una posición no puede gastar el cupo de
+        abrir otra."""
+        return (
+            order.type in (OrderType.STOP_LOSS, OrderType.STOP_LOSS_LIMIT)
+            and not order.is_oco_leg
+            and not order.metadata.get("reduce_only")
+        )
 
     @staticmethod
     def _intrabar_path(candle) -> tuple[float, ...]:
@@ -1463,6 +1515,10 @@ class PaperBroker(Broker):
                 symbol=order.symbol, side=order.side, type=order.type, quantity=position.quantity,
                 price=fill_price, order_id=self.state.generate_order_id(), status=OrderStatus.NEW,
                 working_time=order.working_time,
+                # El cierre se ejecuta CON la orden que lo provoca y al mismo
+                # precio, así que comparte sus mecánicas: una reversión a
+                # mercado desliza, aunque el `PaperOrder` interno sea LIMIT.
+                requested_type=order.requested_type,
             )
         closing.metadata["closes_order_id"] = position.order_id
         closing.metadata["closes_client_order_id"] = position.client_order_id
@@ -1531,8 +1587,34 @@ class PaperBroker(Broker):
             return True
         if order.metadata.get("closes_order_id") is not None:
             return True
-        cost = float(order.quantity * fill_price) * (1 + float(self._commission))
+        # Con el precio DESLIZADO y la comisión fija incluidos: este control
+        # corre antes de `_execute` y con el precio limpio, así que sin esto
+        # una orden al borde del saldo pasaría y dejaría la caja en negativo.
+        precio = self._slipped(order, fill_price)
+        cost = float(order.quantity * precio) * (1 + float(self._commission)) + self.commission_fixed
         return cost <= self._balance + 1e-9
+
+    def _slipped(self, order: PaperOrder, price: Decimal) -> Decimal:
+        """El precio que de verdad se paga: siempre en contra -- una compra
+        más cara, una venta más barata.
+
+        Solo deslizan las órdenes a mercado y las de stop. Una LIMIT se llena
+        a su precio o mejor, nunca peor; es el modelo de TradingView, donde el
+        deslizamiento se aplica a entradas a mercado y a stops.
+
+        Se mira el tipo PEDIDO (`PaperOrder.requested_type`), no el interno:
+        con `fill_model="signal_close"` (el defecto) `place_order` guarda una
+        MARKET como LIMIT interna, así que mirar `order.type` dejaría sin
+        deslizamiento el caso más común de todos. Las patas de OCO no pasan
+        por `place_order` y ahí `order.type` sí es el real -- LIMIT el TP,
+        STOP_LOSS_LIMIT el SL--, que es justo la asimetría realista: un stop
+        desliza, un take profit no."""
+        if not self.slippage:
+            return price
+        if (order.requested_type or order.type) == OrderType.LIMIT:
+            return price
+        factor = 1 + self.slippage if order.side == OrderSide.BUY else 1 - self.slippage
+        return price * Decimal(str(factor))
 
     def _reject(self, order: PaperOrder) -> None:
         order.status = OrderStatus.REJECTED
@@ -1543,6 +1625,11 @@ class PaperBroker(Broker):
 
     def _execute(self, order: PaperOrder, fill_price: Decimal, candle):
         """La contabilidad de un fill: estado de la orden, caja, comisión y report."""
+        # El deslizamiento se aplica AQUÍ y no en `_fill` a propósito:
+        # `_resolve_single_position` (la reversión) y `_apply_position_exit`
+        # llaman a `_execute` por su cuenta con un precio ya resuelto, así que
+        # ponerlo en `_fill` dejaría todas las SALIDAS sin deslizar.
+        fill_price = self._slipped(order, fill_price)
         order.status = OrderStatus.FILLED
         order.executed_qty = order.quantity
         order.fill_price = fill_price
@@ -1556,6 +1643,12 @@ class PaperBroker(Broker):
         order.transact_time = candle.open_time
         order.cumulative_quote_qty = order.quantity * fill_price
         order.commission = order.quantity * Decimal(str(self._commission))
+        if self.commission_fixed and fill_price:
+            # La comisión fija se pacta en moneda de cotización, pero se
+            # acumula en `commission` (activo base) como la de porcentaje: así
+            # el `n` del execution report, `commission_paid` y `total_fees` la
+            # recogen solos, sin que nadie tenga que sumar dos unidades.
+            order.commission += Decimal(str(self.commission_fixed)) / fill_price
 
         notional = float(order.quantity * fill_price)
         commission_quote = float(order.commission * fill_price)

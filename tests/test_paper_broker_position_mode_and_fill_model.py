@@ -70,23 +70,25 @@ class OptionsFromNodeConfigTests(unittest.TestCase):
     traducida a kwargs del constructor -- la MISMA función en los dos motores
     (Django y orquestador), para que no puedan divergir."""
 
+    #: Los defectos completos. `slippage`/`commission_fixed` valen 0 (P1-4):
+    #: el simulador no modelaba ninguno de los dos y con 0 se comporta igual
+    #: que siempre. Lo suyo se prueba en `test_paper_broker_slippage_and_fees`.
+    DEFAULTS = {"commission": 0.001, "position_mode": "single", "fill_model": "signal_close",
+                "market": "spot", "pyramiding": 1, "slippage": 0.0, "commission_fixed": 0.0}
+
     def test_empty_config_gives_the_safe_defaults(self):
-        self.assertEqual(PaperBroker.options_from_config({}),
-                         {"commission": 0.001, "position_mode": "single", "fill_model": "signal_close",
-                          "market": "spot", "pyramiding": 1})
+        self.assertEqual(PaperBroker.options_from_config({}), self.DEFAULTS)
         self.assertEqual(PaperBroker.options_from_config(None)["commission"], 0.001)
 
     def test_reads_the_three_options_with_commission_in_percent(self):
         options = PaperBroker.options_from_config(
             {"commission_pct": 0, "position_mode": "single", "fill_model": "next_open", "market": "spot"})
-        self.assertEqual(options, {"commission": 0.0, "position_mode": "single", "fill_model": "next_open",
-                          "market": "spot", "pyramiding": 1})
+        self.assertEqual(options, {**self.DEFAULTS, "commission": 0.0, "fill_model": "next_open"})
         self.assertAlmostEqual(PaperBroker.options_from_config({"commission_pct": "0.075"})["commission"], 0.00075)
 
     def test_blank_values_fall_back_to_defaults(self):
         options = PaperBroker.options_from_config({"commission_pct": "", "position_mode": "", "fill_model": None})
-        self.assertEqual(options, {"commission": 0.001, "position_mode": "single", "fill_model": "signal_close",
-                          "market": "spot", "pyramiding": 1})
+        self.assertEqual(options, self.DEFAULTS)
 
     def test_invalid_values_fail_loudly(self):
         for config in ({"commission_pct": "abc"}, {"commission_pct": -1}, {"position_mode": "x"}, {"fill_model": "x"}):
