@@ -273,6 +273,12 @@ class ParsedExecutionReport:
         Por qué se cerró, si no fue una señal: `"SL"` cuando la cerró una
         `PositionExit` (stop loss o trailing stop). `None` = señal (reversión
         o `reduce_only`).
+    partial_close:
+        `True` cuando este fill cerró SOLO UNA PARTE de la entrada, que sigue
+        abierta por el resto (`scale-out`). El consumidor tiene que poder
+        distinguirlo: dar la operación por terminada en la primera salida
+        parcial descuenta una posición abierta que sigue abierta, y ese
+        contador es el que miran los nodos de tope de posiciones.
     """
 
     execution_type: str
@@ -290,6 +296,7 @@ class ParsedExecutionReport:
     closes_order_id: str | None = None
     closes_client_order_id: str | None = None
     close_reason: str | None = None
+    partial_close: bool = False
 
     @property
     def is_position_close(self) -> bool:
@@ -386,6 +393,8 @@ class ExecutionReportFactory:
             report["closes_c"] = order.metadata.get("closes_client_order_id") or ""
             if order.metadata.get("close_reason"):
                 report["closes_r"] = order.metadata["close_reason"]
+            if order.metadata.get("partial_close"):
+                report["closes_p"] = True
         return report
 
     @staticmethod
@@ -429,6 +438,7 @@ class ExecutionReportFactory:
             closes_order_id=report.get("closes") or None,
             closes_client_order_id=report.get("closes_c") or None,
             close_reason=report.get("closes_r") or None,
+            partial_close=bool(report.get("closes_p")),
         )
 
     @staticmethod
@@ -475,6 +485,24 @@ def _as_instant(moment: "datetime | None") -> datetime:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=timezone.utc)
     return moment.astimezone(timezone.utc)
+
+
+def remaining_quantity(entry: "PaperOrder") -> Decimal:
+    """Lo que SIGUE abierto de una entrada: su cantidad menos lo ya cerrado
+    por salidas parciales (`closed_quantity`).
+
+    Se lleva en metadatos y no bajando `entry.quantity` a proposito: esa
+    orden es el registro historico del fill, y reescribirla haria que una
+    entrada de 4 unidades pasara a figurar como de 3 en cuanto alguien
+    recogiera beneficios a mitad de camino.
+
+    Es funcion de modulo porque la posicion abierta se reconstruye en TRES
+    sitios -- aqui, en el adaptador del orquestador y en
+    `operations_snapshot` (luarix-web-server) -- y los tres tienen que contar
+    lo mismo. Re-derivarlo en cada uno es como se separan.
+    """
+    cerrada = entry.metadata.get("closed_quantity")
+    return entry.quantity - Decimal(str(cerrada)) if cerrada else entry.quantity
 
 
 def pair_entries_with_ocos(state: "EngineState") -> list[tuple["PaperOrder", "PaperOCO | None"]]:
@@ -727,6 +755,33 @@ class PaperBroker(Broker):
         # vale 0.0, no desaparece del resultado.
         return saldo if not asset else {asset: saldo.get(asset, 0.0)}
 
+    _remaining_quantity = staticmethod(remaining_quantity)
+
+    def _close_part_of(self, entry: "PaperOrder", quantity: Decimal) -> None:
+        """Anota que `quantity` de `entry` ya no esta abierta. Cuando no queda
+        nada, la entrada se marca cerrada -- el mismo `closed` de siempre, asi
+        que todo lo que ya miraba ese campo sigue funcionando."""
+        cerrada = Decimal(str(entry.metadata.get("closed_quantity", 0))) + quantity
+        entry.metadata["closed_quantity"] = str(cerrada)
+        if cerrada >= entry.quantity:
+            entry.metadata["closed"] = True
+
+    def _shrink_protection(self, entry: "PaperOrder", quantity: Decimal) -> None:
+        """Baja en `quantity` las patas del OCO que protege `entry`, en vez de
+        cancelarlo.
+
+        Un cierre parcial que cancelara la proteccion dejaria SIN STOP la
+        parte que sigue abierta -- justo al recoger beneficios a mitad de
+        camino, que es cuando mas se usa. Y dejarla con su cantidad original
+        es peor todavia: al dispararse venderia mas de lo abierto y abriria
+        una posicion en contra.
+        """
+        for protegida, oco in pair_entries_with_ocos(self.state):
+            if protegida is not entry or oco is None or not oco.active:
+                continue
+            for leg in (oco.tp_order, oco.sl_order):
+                leg.quantity = max(Decimal("0"), leg.quantity - quantity)
+
     def _open_position_entries(self) -> list["PaperOrder"]:
         """Las órdenes de ENTRADA (no piernas de OCO) que siguen abiertas --
         `EngineState.positions`/`PaperPosition` se declaran pero NUNCA se
@@ -755,7 +810,7 @@ class PaperBroker(Broker):
         # enlace, la heurística de siempre: abierta mientras su OCO siga activa.
         open_entries: list[PaperOrder] = []
         for entry, oco in pair_entries_with_ocos(self.state):
-            if entry.metadata.get("closed"):
+            if entry.metadata.get("closed") or self._remaining_quantity(entry) <= 0:
                 continue
             if oco is None or oco.entry_order_id is not None or oco.active:
                 open_entries.append(entry)
@@ -779,7 +834,7 @@ class PaperBroker(Broker):
                 # siempre positiva, igual que en Bitunix -- la dirección va
                 # aparte.
                 side="LONG" if entry.side == OrderSide.BUY else "SHORT",
-                quantity=abs(float(entry.quantity)),
+                quantity=abs(float(self._remaining_quantity(entry))),
                 entry_price=float(entry.fill_price) if entry.fill_price is not None else 0.0,
                 mark_price=self._last_close,
                 market=market,
@@ -829,7 +884,7 @@ class PaperBroker(Broker):
         for entry in self._open_position_entries():
             if entry.symbol.upper() != simbolo:
                 continue
-            cantidad = float(entry.quantity)
+            cantidad = float(self._remaining_quantity(entry))
             lado = str(getattr(entry.side, "value", entry.side)).upper()
             # Un largo TIENE el activo (suma); un corto lo DEBE (resta). La
             # caja ya lleva la pata contraria de la entrada, así que esto la
@@ -1116,7 +1171,7 @@ class PaperBroker(Broker):
         return self.place_oco_order(
             symbol=entry.symbol,
             side=closing_side,
-            quantity=entry.quantity,
+            quantity=self._remaining_quantity(entry),
             take_profit_price=new_tp,
             stop_price=new_sl,
             stop_limit_price=new_sl_limit,
@@ -1259,7 +1314,8 @@ class PaperBroker(Broker):
         closing_side = OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
         price = Decimal(str(exit_price))
         closing = PaperOrder(
-            symbol=position.symbol, side=closing_side, type=OrderType.STOP_LOSS, quantity=position.quantity,
+            symbol=position.symbol, side=closing_side, type=OrderType.STOP_LOSS,
+            quantity=self._remaining_quantity(position),
             price=price, stop_price=price, order_id=self.state.generate_order_id(), status=OrderStatus.NEW,
         )
         closing.metadata.update({
@@ -1519,16 +1575,29 @@ class PaperBroker(Broker):
             self._reject(order)
             return False
 
-        for oco in self.state.oco_orders:
-            if oco.active and oco.symbol.upper() == order.symbol.upper():
-                self.cancel_oco(oco.symbol, oco.list_id)
+        abierta = self._remaining_quantity(position)
+        # Una salida `reduce_only` puede cerrar SOLO UNA PARTE. Nunca mas de
+        # lo abierto: pedir 10 sobre 4 cierra 4, porque el exceso abriria una
+        # posicion en contra, que es lo contrario de lo que pide una orden
+        # que dice "solo reducir".
+        cerrada = min(order.quantity, abierta) if reduce_only else abierta
+        parcial = reduce_only and cerrada < abierta
+
+        if parcial:
+            # La proteccion se REDIMENSIONA, no se cancela: cancelarla dejaria
+            # sin stop la parte que sigue abierta.
+            self._shrink_protection(position, cerrada)
+        else:
+            for oco in self.state.oco_orders:
+                if oco.active and oco.symbol.upper() == order.symbol.upper():
+                    self.cancel_oco(oco.symbol, oco.list_id)
 
         if reduce_only:
             closing = order
-            closing.quantity = position.quantity
+            closing.quantity = cerrada
         else:
             closing = PaperOrder(
-                symbol=order.symbol, side=order.side, type=order.type, quantity=position.quantity,
+                symbol=order.symbol, side=order.side, type=order.type, quantity=cerrada,
                 price=fill_price, order_id=self.state.generate_order_id(), status=OrderStatus.NEW,
                 working_time=order.working_time,
                 # El cierre se ejecuta CON la orden que lo provoca y al mismo
@@ -1538,7 +1607,9 @@ class PaperBroker(Broker):
             )
         closing.metadata["closes_order_id"] = position.order_id
         closing.metadata["closes_client_order_id"] = position.client_order_id
-        position.metadata["closed"] = True
+        if parcial:
+            closing.metadata["partial_close"] = True
+        self._close_part_of(position, cerrada)
         self._execute(closing, fill_price, candle)
         return True
 
@@ -1560,13 +1631,19 @@ class PaperBroker(Broker):
         if target is None:
             self._reject(order)
             return False
-        for entry, oco in pair_entries_with_ocos(self.state):
-            if entry is target and oco is not None and oco.active:
-                self.cancel_oco(oco.symbol, oco.list_id)
-        order.quantity = target.quantity
+        abierta = self._remaining_quantity(target)
+        cerrada = min(order.quantity, abierta)
+        if cerrada < abierta:
+            self._shrink_protection(target, cerrada)
+            order.metadata["partial_close"] = True
+        else:
+            for entry, oco in pair_entries_with_ocos(self.state):
+                if entry is target and oco is not None and oco.active:
+                    self.cancel_oco(oco.symbol, oco.list_id)
+        order.quantity = cerrada
         order.metadata["closes_order_id"] = target.order_id
         order.metadata["closes_client_order_id"] = target.client_order_id
-        target.metadata["closed"] = True
+        self._close_part_of(target, cerrada)
         return True
 
     def _expire_orders_out_of_candles(self, candle) -> None:
