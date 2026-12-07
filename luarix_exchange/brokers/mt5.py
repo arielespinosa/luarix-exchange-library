@@ -238,7 +238,13 @@ class MT5Broker(Broker):
         take_profit_price: float,
         stop_price: float,
         stop_limit_price: float,
+        take_profit_client_order_id: str | None = None,
+        stop_loss_client_order_id: str | None = None,
     ) -> tuple[str, OrderAck, OrderAck]:
+        # MT5 no coloca dos ordenes: modifica la POSICION para ponerle SL y
+        # TP, asi que no hay orden hermana que duplicar y no hay donde meter
+        # un `client_order_id`. Se aceptan y se ignoran para no obligar al
+        # motor a preguntar con quien habla.
         # Buscar la posición abierta para este símbolo
         positions = mt5.positions_get(symbol=symbol)
         if positions is None or len(positions) == 0:

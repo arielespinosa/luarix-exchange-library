@@ -660,6 +660,8 @@ class BinanceBroker(
         take_profit_price: float,
         stop_price: float,
         stop_limit_price: float,
+        take_profit_client_order_id: str | None = None,
+        stop_loss_client_order_id: str | None = None,
     ) -> tuple[str, OrderAck, OrderAck]:
         """Coloca un OCO (One-Cancels-Other) para cerrar una posición con TP y SL.
 
@@ -691,6 +693,16 @@ class BinanceBroker(
             take_profit_price:  Precio objetivo de ganancia (orden LIMIT).
             stop_price:         Precio de activación del stop loss.
             stop_limit_price:   Precio límite de la orden stop (ligeramente peor que stop_price).
+            take_profit_client_order_id: Nuestro id para la pata de take profit.
+                              Es la clave con la que Binance rechaza un reintento
+                              del mismo OCO. Sin él se genera un uuid por intento,
+                              y un OCO reintentado deja DOS take-profits sobre la
+                              misma posición: el que sobra, al saltar, no cierra
+                              nada -- abre posición en contra.
+            stop_loss_client_order_id: Lo mismo para la pata de stop loss. Debe
+                              ser DISTINTO del de take profit: comparten posición
+                              y vela, y con el mismo id Binance rechazaría la
+                              segunda pata y la posición quedaría a medio proteger.
 
         Returns:
             Tuple (oco_list_id, tp_ack, sl_ack):
@@ -724,6 +736,8 @@ class BinanceBroker(
             symbol, side, quantity,
             take_profit_price, stop_price, stop_limit_price,
             filters,
+            take_profit_client_order_id=take_profit_client_order_id,
+            stop_loss_client_order_id=stop_loss_client_order_id,
         )
 
         if self.test_order:
@@ -1093,11 +1107,21 @@ class BinanceBroker(
         stop_price: float,
         stop_limit_price: float,
         filters: SymbolFilters,
+        take_profit_client_order_id: str | None = None,
+        stop_loss_client_order_id: str | None = None,
     ) -> dict:
         """Construye el payload para la API de Binance de una orden OCO.
 
-        Genera IDs únicos con prefijos "tb-tp-" (take profit) y "tb-sl-" (stop loss)
-        para poder identificar cada orden en el historial de Binance.
+        El `client_order_id` lo pone el CLIENTE en la petición y Binance lo
+        guarda y lo devuelve: es la única clave con la que puede RECHAZAR un
+        duplicado. Si el llamador pasa los suyos, viajan tal cual, y un
+        reintento del mismo OCO -- timeout, corte de red, worker reiniciado --
+        choca con el id ya registrado en vez de abrir un segundo take-profit.
+
+        Sin ellos genera ids con prefijos "tb-tp-" / "tb-sl-", que sirven para
+        reconocer la orden en el historial pero NO como clave de idempotencia:
+        cada intento manda un uuid nuevo. Se mantiene para el backtest y para
+        cualquier llamador que no los pase, donde no hay reintentos.
         """
         quantity_r = _round_to_step(quantity, filters.step_size)
         if quantity_r <= 0:
@@ -1111,8 +1135,8 @@ class BinanceBroker(
             "stopPrice": _round_to_step(stop_price, filters.tick_size),
             "stopLimitPrice": _round_to_step(stop_limit_price, filters.tick_size),
             "stopLimitTimeInForce": "GTC",
-            "limitClientOrderId": f"tb-tp-{uuid4().hex[:16]}",
-            "stopClientOrderId": f"tb-sl-{uuid4().hex[:16]}",
+            "limitClientOrderId": take_profit_client_order_id or f"tb-tp-{uuid4().hex[:16]}",
+            "stopClientOrderId": stop_loss_client_order_id or f"tb-sl-{uuid4().hex[:16]}",
         }
 
     def _extract_fills(self, order: OrderRequest, raw: dict) -> list[Fill]:

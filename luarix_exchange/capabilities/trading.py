@@ -140,8 +140,21 @@ class NativeOco(CapabilityInterface):
     def place_oco_order(
         self, symbol: str, side: Side, quantity: float,
         take_profit_price: float, stop_price: float, stop_limit_price: float,
+        take_profit_client_order_id: str | None = None,
+        stop_loss_client_order_id: str | None = None,
     ) -> tuple[str, OrderAck, OrderAck]:
-        """Coloca el OCO; devuelve (id de la lista, ack TP, ack SL)."""
+        """Coloca el OCO; devuelve (id de la lista, ack TP, ack SL).
+
+        Los dos `client_order_id` son opcionales y son NUESTROS: el exchange
+        los guarda y los devuelve, y son la unica clave con la que puede
+        rechazar un reintento del mismo OCO. Sin ellos cada intento manda ids
+        nuevos, el reintento deja DOS take-profits sobre la misma posicion, y
+        el que sobra -- al saltar -- no cierra nada: abre posicion en contra.
+        Se derivan del id de la entrada con
+        `luarix_exchange.brokers.client_order_ids.oco_leg_client_order_ids`.
+        Un broker que no los soporte los acepta y los ignora, para que el
+        motor no tenga que preguntar con quien esta hablando.
+        """
 
     @abstractmethod
     def cancel_oco(self, symbol: str, oco_list_id: int) -> OrderAck:

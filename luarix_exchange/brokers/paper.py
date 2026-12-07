@@ -1006,12 +1006,26 @@ class PaperBroker(Broker):
         stop_price: float,
         stop_limit_price: float,
         entry_order_id: int | None = None,
+        take_profit_client_order_id: str | None = None,
+        stop_loss_client_order_id: str | None = None,
     ) -> tuple[str, OrderAck, OrderAck]:
         """`entry_order_id`: la entrada que protege. Sin él, la última entrada
         abierta de `symbol` del lado contrario a `side` que no tenga ya una OCO
         activa -- el patrón de los dos motores (la OCO se coloca al llenar la
         entrada). Antes no había enlace y se emparejaba por posición en la
-        lista, lo que con SL/TP en solo una pata dejaba posiciones fantasma."""
+        lista, lo que con SL/TP en solo una pata dejaba posiciones fantasma.
+
+        `take_profit_client_order_id` / `stop_loss_client_order_id`: NUESTRO id
+        para cada pata. El `client_order_id` lo pone el cliente en la petición
+        y el exchange lo guarda y lo devuelve: es lo único que le permite
+        RECHAZAR un duplicado. Sin ellos, un TP cuya respuesta se perdiera
+        podía colocarse DOS VECES sobre la misma posición, y un take-profit de
+        sobra, al saltar, no cierra nada: abre posición en contra.
+
+        Opcionales a propósito: un backtest no reintenta nada, y ahí los ids
+        aleatorios de siempre están bien. Dos ids DISTINTOS para las dos
+        patas, porque comparten entrada y vela: con el mismo, un exchange
+        rechazaría la segunda y la posición quedaría a medio proteger."""
         if entry_order_id is None:
             entry_order_id = self._unprotected_entry_for(symbol, OrderSide(side.value))
         list_id = self.state.generate_oco_id()
@@ -1027,6 +1041,7 @@ class PaperBroker(Broker):
             price=Decimal(str(take_profit_price)),
             order_id=self.state.generate_order_id(),
             order_list_id=list_id,
+            client_order_id=take_profit_client_order_id,
             is_oco_leg=True,
             working_time=now,
         )
@@ -1039,6 +1054,7 @@ class PaperBroker(Broker):
             stop_price=Decimal(str(stop_price)),
             order_id=self.state.generate_order_id(),
             order_list_id=list_id,
+            client_order_id=stop_loss_client_order_id,
             is_oco_leg=True,
             working_time=now,
         )

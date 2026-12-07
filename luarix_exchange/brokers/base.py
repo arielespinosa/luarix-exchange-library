@@ -394,7 +394,14 @@ class Broker(Exchange, MarketData, Account, Trading, Derivatives, NativeOco):
         pass
 
     @abstractmethod
-    def place_oco_order(self, symbol: str, side: Side, quantity: float, take_profit_price: float, stop_price: float, stop_limit_price: float) -> tuple[str, OrderAck, OrderAck]:
+    def place_oco_order(
+        self, symbol: str, side: Side, quantity: float,
+        take_profit_price: float, stop_price: float, stop_limit_price: float,
+        take_profit_client_order_id: str | None = None,
+        stop_loss_client_order_id: str | None = None,
+    ) -> tuple[str, OrderAck, OrderAck]:
+        """Ver `luarix_exchange.capabilities.trading.NativeOco.place_oco_order`
+        para que son los dos `client_order_id` y por que son opcionales."""
         pass
 
     @abstractmethod

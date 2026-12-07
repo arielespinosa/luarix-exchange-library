@@ -619,7 +619,8 @@ class BitunixBroker(Broker, SymbolRulesSource, AccountSummarySource, TickerStats
     # OCO -- no existe en Bitunix
     # ─────────────────────────────────────────────
 
-    def place_oco_order(self, symbol, side, quantity, take_profit_price, stop_price, stop_limit_price):
+    def place_oco_order(self, symbol, side, quantity, take_profit_price, stop_price, stop_limit_price,
+                        take_profit_client_order_id=None, stop_loss_client_order_id=None):
         raise NotImplementedError(
             "Bitunix no tiene OCO nativo. En futuros el TP/SL van ADJUNTOS a la orden de entrada "
             "(`OrderRequest.tp_price`/`sl_price`), que además es atómico; en spot hay que "
