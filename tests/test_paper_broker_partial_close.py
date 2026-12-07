@@ -196,3 +196,34 @@ class PartialCloseReportTests(unittest.TestCase):
         broker.on_candle(SYMBOL, "1h", _candle(3, 110, 111, 109, 110))
         total = [ExecutionReportFactory.parse(r) for r in reports if r["x"] == "TRADE"]
         self.assertEqual([(p.quantity, p.partial_close) for p in total], [(3.0, False)])
+
+
+class CloseOppositeTests(unittest.TestCase):
+    """`close_opposite` cierra la posicion ENTERA, no "su cantidad".
+
+    Es el `strategy.entry` de TradingView contra una posicion contraria: la
+    cierra y no abre la opuesta. Su cantidad describe la ENTRADA que no se
+    llega a tomar -- se dimensiono con el capital y el precio de ESTA vela,
+    que no es el precio al que se abrio lo que hay. Usarla para medir el
+    cierre dejaria un resto abierto del que nadie sabe nada.
+
+    Solo una orden que pide `reduce_only` de verdad puede cerrar una parte, y
+    para eso esta `scale-out`.
+    """
+
+    def test_a_close_opposite_order_closes_the_whole_position(self):
+        broker = PaperBroker(initial_balance=100_000, commission=0.0, fill_model="next_open",
+                             market="futures", position_mode="single")
+        broker.on_kline = lambda tick: None
+        broker.on_candle(SYMBOL, "1h", _candle(0, 100, 101, 99, 100))
+        broker.place_order(OrderRequest(symbol=SYMBOL, side=Side.BUY, quantity=4,
+                                        order_type=OrderType.MARKET))
+        broker.on_candle(SYMBOL, "1h", _candle(1, 100, 101, 99, 100))
+
+        # La contraria pide 3 de las 4 abiertas, con `close_opposite`.
+        broker.place_order(OrderRequest(symbol=SYMBOL, side=Side.SELL, quantity=3,
+                                        order_type=OrderType.MARKET,
+                                        metadata={"close_opposite": True}))
+        broker.on_candle(SYMBOL, "1h", _candle(2, 110, 111, 109, 110))
+
+        self.assertEqual([(p.side, p.quantity) for p in broker.get_positions(market="futures")], [])

@@ -1554,7 +1554,9 @@ class PaperBroker(Broker):
         no debe llenarse (rechazada)."""
         open_entries = [e for e in self._open_position_entries() if e.symbol.upper() == order.symbol.upper()]
         position = open_entries[-1] if open_entries else None
-        reduce_only = bool(order.metadata.get("reduce_only"))
+        # Lo que la orden PIDIÓ. Solo esto puede cerrar una parte: ver abajo.
+        pide_reducir = bool(order.metadata.get("reduce_only"))
+        reduce_only = pide_reducir
         # `close_opposite` (`strategy.order` de TradingView): sin posición
         # abre como cualquier entrada, pero contra una posición contraria solo
         # la CIERRA, sin abrir la opuesta (como `reduce_only` en ese caso).
@@ -1580,8 +1582,14 @@ class PaperBroker(Broker):
         # lo abierto: pedir 10 sobre 4 cierra 4, porque el exceso abriria una
         # posicion en contra, que es lo contrario de lo que pide una orden
         # que dice "solo reducir".
-        cerrada = min(order.quantity, abierta) if reduce_only else abierta
-        parcial = reduce_only and cerrada < abierta
+        #
+        # Y SOLO la que lo pidio. Un cierre forzado por `close_opposite` cierra
+        # la posicion ENTERA: su cantidad describe la ENTRADA que no se llega a
+        # tomar -- dimensionada con el capital y el precio de ESTA vela, no con
+        # el precio al que se abrio lo que hay -- y medir el cierre con ella
+        # dejaria un resto abierto del que nadie sabe nada.
+        cerrada = min(order.quantity, abierta) if pide_reducir else abierta
+        parcial = pide_reducir and cerrada < abierta
 
         if parcial:
             # La proteccion se REDIMENSIONA, no se cancela: cancelarla dejaria
