@@ -241,6 +241,62 @@ class SeedPendingOrdersTests(unittest.TestCase):
         self.assertEqual(len(self.broker.state.oco_orders), 1)
 
 
+class SeededOrdersKeepTheirCandleValidityTests(unittest.TestCase):
+    """`candles_left` tiene que viajar en el snapshot y volver al sembrar.
+
+    Una orden "valida para la vela siguiente" (`valid_candles`) lleva su
+    cuenta atras en `metadata["candles_left"]`. En vivo cada vela es una
+    corrida nueva del orquestador: la orden se guarda en el snapshot al
+    acabar la pasada y se vuelve a sembrar al empezar la siguiente. Si la
+    siembra no restaura esa cuenta, `_expire_orders_out_of_candles` -- que
+    SALTA las ordenes sin la clave -- no la caduca jamas: la orden se vuelve
+    INMORTAL, y una entrada que debia valer una vela sigue viva semanas
+    despues, lista para llenar contra un precio que ya no tiene nada que ver
+    con la senal que la coloco."""
+
+    def setUp(self):
+        self.broker = PaperBroker(initial_balance=10_000.0, commission=0.0)
+        self.broker.on_kline = lambda tick: None
+
+    def _vela(self, hour, close=100.0):
+        import pandas as pd
+        return pd.Series({"date": datetime(2026, 1, 1, hour), "open": close,
+                          "high": close + 1, "low": close - 1, "close": close,
+                          "volume": 1.0})
+
+    def test_a_seeded_order_keeps_its_candles_left(self):
+        seed_paper_state(self.broker, pending_orders=[{
+            "symbol": "BTCUSDT", "side": "BUY", "type": "LIMIT",
+            "quantity": 1.0, "price": 1.0, "status": "NEW", "candles_left": 2,
+        }])
+
+        orden = self.broker.state.pending_orders[0]
+        self.assertEqual(orden.metadata.get("candles_left"), 2)
+
+    def test_a_seeded_order_still_expires(self):
+        """La consecuencia de verdad: que la cuenta atras siga corriendo."""
+        seed_paper_state(self.broker, pending_orders=[{
+            "symbol": "BTCUSDT", "side": "BUY", "type": "LIMIT",
+            "quantity": 1.0, "price": 1.0, "status": "NEW", "candles_left": 1,
+        }])
+
+        self.broker.on_candle("BTCUSDT", "1h", self._vela(1))
+
+        self.assertEqual(self.broker.state.pending_orders, [],
+                         "la orden sembrada se volvio inmortal")
+
+    def test_an_order_without_candle_validity_is_not_given_one(self):
+        """Una orden sin `valid_candles` no caduca nunca, por diseno. Sembrarla
+        no puede inventarle una caducidad."""
+        seed_paper_state(self.broker, pending_orders=[{
+            "symbol": "BTCUSDT", "side": "BUY", "type": "LIMIT",
+            "quantity": 1.0, "price": 1.0, "status": "NEW",
+        }])
+
+        orden = self.broker.state.pending_orders[0]
+        self.assertNotIn("candles_left", orden.metadata)
+
+
 class SeededStateWorksWithTheSimulatorTests(unittest.TestCase):
     """La prueba que de verdad importa: lo sembrado tiene que COMPORTARSE,
     no solo estar."""

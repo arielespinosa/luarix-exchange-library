@@ -625,6 +625,11 @@ class PaperBroker(Broker):
         self._balance = initial_balance
         self._commission = commission
         self._last_close: float = 0.0
+        #: símbolo (mayúsculas) -> hora de apertura de la última vela que ya
+        #: gastó su turno de caducidad. Una vela es una VENTANA, no una
+        #: llamada: alimentar la misma dos veces no puede cobrarla dos veces
+        #: (ver `_expire_orders_out_of_candles`).
+        self._candles_charged: dict[str, object] = {}
         self.on_execution_report = on_execution_report
         self.on_kline = on_kline
         self.on_candle_processed = None
@@ -1654,9 +1659,27 @@ class PaperBroker(Broker):
         self._close_part_of(target, cerrada)
         return True
 
-    def _expire_orders_out_of_candles(self, candle) -> None:
+    def _expire_orders_out_of_candles(self, candle: Candle) -> None:
         """Las órdenes con validez en velas (`candles_left`) de ESTE par que
-        esta vela no llenó gastan una vela; al llegar a 0, expiran."""
+        esta vela no llenó gastan una vela; al llegar a 0, expiran.
+
+        **Una vela, un cobro.** Una vela es una VENTANA, no una llamada: si la
+        misma `(símbolo, hora de apertura)` se alimenta otra vez, no vuelve a
+        cobrar. Quien lo hace es el vivo -- `advance_broker_clock`
+        (luarix-orchestator) llama a `on_candle()` dos veces en la misma
+        pasada, antes y después de correr el grafo, y la segunda es la que
+        LLENA una orden de mercado recién colocada. Sin esta guarda, una orden
+        que el grafo acababa de colocar solo existía para esa segunda llamada,
+        así que `candles_left=1` pasaba a 0 y EXPIRABA dentro de su propia
+        pasada: nunca llegaba viva a la vela siguiente, que es justo para lo
+        que se colocó.
+
+        En backtest no cambia nada: ahí cada vela trae su propia hora de
+        apertura y se cobra una sola vez, como siempre."""
+        key = str(candle.symbol).upper()
+        if self._candles_charged.get(key) == candle.open_time:
+            return
+        self._candles_charged[key] = candle.open_time
         for order in list(self.state.pending_orders):
             if "candles_left" not in order.metadata:
                 continue

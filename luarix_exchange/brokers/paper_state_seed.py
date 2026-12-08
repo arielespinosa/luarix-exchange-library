@@ -89,6 +89,26 @@ def _entry_price(position: Mapping[str, Any]) -> Decimal | None:
                    else position.get("entry_price"))
 
 
+def _candle_validity(order: Mapping[str, Any]) -> dict[str, int]:
+    """La cuenta atras de una orden con validez en velas (`valid_candles`),
+    si el snapshot la trae.
+
+    Tiene que viajar. En vivo cada vela es una corrida nueva: la orden se
+    guarda al acabar la pasada y se vuelve a sembrar al empezar la
+    siguiente. `PaperBroker._expire_orders_out_of_candles` SALTA las ordenes
+    sin esta clave, asi que una siembra que la perdiera dejaria la orden
+    INMORTAL -- lista para llenar, velas despues, contra un precio que ya no
+    tiene nada que ver con la senal que la coloco."""
+    remaining = order.get("candles_left")
+    if remaining is None:
+        return {}
+    try:
+        return {"candles_left": int(remaining)}
+    except (TypeError, ValueError):
+        logger.warning("Siembra: `candles_left` no numerico (%r) -- la orden se siembra sin caducidad.", remaining)
+        return {}
+
+
 def _order_type(name: Any) -> OrderType:
     """Un tipo desconocido cae a `LIMIT`: sembrar una pendiente con el tipo
     equivocado es mejor que perderla, y `LIMIT` es el único que el matching
@@ -179,7 +199,7 @@ def seed_paper_state(
             order_id=broker.state.generate_order_id(),
             order_list_id=order_list_id,
             is_oco_leg=is_oco_leg,
-            metadata=dict(SEEDED),
+            metadata={**SEEDED, **_candle_validity(orden)},
         )
 
     for entry_id, ordenes in grupos.items():
