@@ -29,10 +29,11 @@ class FlagsCompatTests(unittest.TestCase):
     def test_los_flags_conservan_sus_valores(self):
         for ruta, esperado in ESPERADO.items():
             with self.subTest(ruta):
-                try:
-                    cls = _clase(ruta)
-                except ImportError as exc:  # MT5 solo existe en Windows con el extra [mt5]
-                    self.skipTest(f"{ruta}: {exc}")
+                # Sin `try/except ImportError`: un broker que ni importa no
+                # puede dar por buenos sus flags. El `skipTest` de antes
+                # hacia que 3 de los 4 brokers desaparecieran en un entorno
+                # sin los SDK opcionales y el test reportara UN solo pase.
+                cls = _clase(ruta)
                 real = (cls.supports_oco, cls.supports_futures, cls.supports_independent_orders)
                 self.assertEqual(real, esperado)
 

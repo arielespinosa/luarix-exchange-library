@@ -398,6 +398,71 @@ class ExecutionReportFactory:
         return report
 
     @staticmethod
+    def from_exchange_order(
+        order: "OrderRequest", ack: "OrderAck", fills: "list[Fill]", *, execution_type: str,
+    ) -> dict:
+        """El mismo informe que `build()`, pero a partir de lo que devuelve
+        un exchange REAL (`broker.place_order() -> (OrderAck, [Fill])`).
+
+        Existe porque el consumidor que convierte el plan de un nodo Stop
+        Loss / Take Profit en una orden de verdad
+        (`position_tracking._handle_entry_fill`, luarix-orchestator) se
+        alimenta EXCLUSIVAMENTE de estos informes. Mientras solo supimos
+        construirlos desde una `PaperOrder`, una cuenta real entraba en
+        posicion y el TP/SL no se colocaba jamas.
+
+        El precio es el MEDIO PONDERADO de todos los fills: una orden de
+        mercado grande se come varios niveles del libro, y un stop calculado
+        sobre el precio del primero quedaria dentro del ruido.
+        """
+        cantidad = sum(float(fill.quantity) for fill in fills)
+        notional = sum(float(fill.quantity) * float(fill.price) for fill in fills)
+        precio = (notional / cantidad) if cantidad else float(order.price or 0.0)
+        comision = sum(float(fill.fee or 0.0) for fill in fills)
+        momento = fills[-1].timestamp if fills else datetime.now(timezone.utc)
+        side = (ack.side or order.side)
+        identidad = ack.exchange_order_id or ack.client_order_id or order.client_order_id or ""
+        return {
+            "e": "executionReport",
+            "E": int(momento.timestamp() * 1000),
+            "s": ack.symbol or order.symbol,
+            "c": ack.client_order_id or order.client_order_id or "",
+            "S": getattr(side, "value", str(side)),
+            "o": getattr(order.order_type, "value", str(order.order_type)),
+            "f": getattr(getattr(order, "time_in_force", None), "value", "GTC"),
+            "q": str(float(order.quantity)),
+            "p": str(float(order.price or 0.0)),
+            "P": str(float(order.stop_price or 0.0)),
+            "F": "0",
+            # -1 == no pertenece a ningun OCO. Una entrada suelta TIENE que
+            # salir asi, o `apply_execution_reports` tratara su fill como el
+            # de una pata de salida y cerrara una posicion que nadie abrio.
+            "g": str(ack.oco_list_id) if ack.oco_list_id else -1,
+            "C": "",
+            "x": execution_type,
+            "X": getattr(ack.status, "value", "NEW"),
+            "r": "NONE",
+            "i": str(identidad),
+            "l": str(float(fills[-1].quantity)) if fills else "0",
+            "z": str(cantidad),
+            "L": str(precio),
+            "n": str(comision),
+            "N": (fills[-1].fee_asset if fills else None) or "",
+            "T": int(momento.timestamp() * 1000),
+            "t": -1,
+            "I": str(identidad),
+            "w": execution_type == "NEW",
+            "m": False,
+            "M": False,
+            "O": int(momento.timestamp() * 1000),
+            "Z": str(notional),
+            "Y": str(notional),
+            "Q": "0",
+            "W": int(momento.timestamp() * 1000),
+            "V": "NONE",
+        }
+
+    @staticmethod
     def parse(report: dict) -> ParsedExecutionReport:
         """El inverso de `build()`: traduce un execution report ya emitido de
         vuelta a un `ParsedExecutionReport` tipado.

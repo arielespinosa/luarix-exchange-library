@@ -1,7 +1,34 @@
 from datetime import datetime, timezone
 from typing import Callable
 
-import MetaTrader5 as mt5
+
+
+class _MetaTrader5Perezoso:
+    """El paquete oficial `MetaTrader5` es SOLO Windows y va en el extra
+    `[mt5]`. Importarlo al cargar este modulo hacia que la clase entera
+    fuera inalcanzable sin el -- ni siquiera para leer sus atributos de
+    clase.
+
+    Costaba algo concreto: el test que comprueba que los flags
+    (`supports_oco`/`supports_futures`/`supports_independent_orders`) no
+    cambian, y que web-server espeja en su catalogo para decidir COMO
+    proteger una posicion, se saltaba en silencio para este broker.
+
+    Con esto el modulo importa en cualquier sistema y el paquete solo hace
+    falta cuando se CONECTA de verdad, que es cuando de todas formas hace
+    falta un terminal MT5 corriendo."""
+
+    _modulo = None
+
+    def __getattr__(self, nombre: str):
+        if _MetaTrader5Perezoso._modulo is None:
+            import MetaTrader5  # noqa: PLC0415
+
+            _MetaTrader5Perezoso._modulo = MetaTrader5
+        return getattr(_MetaTrader5Perezoso._modulo, nombre)
+
+
+mt5 = _MetaTrader5Perezoso()
 
 from luarix_exchange.brokers.base import Broker
 from luarix_exchange.capabilities import Capability
